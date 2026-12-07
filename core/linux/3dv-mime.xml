@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The 3D model types 3Dv opens and draws thumbnails for (linux/3dv.thumbnailer),
+     including those shared-mime-info does not know. Installed to
+     /usr/share/mime/packages; the package manager's trigger runs update-mime-database. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="model/gltf-binary">
+    <comment>glTF binary 3D model</comment>
+    <glob pattern="*.glb"/>
+  </mime-type>
+  <mime-type type="model/gltf+json">
+    <comment>glTF 3D model</comment>
+    <glob pattern="*.gltf"/>
+  </mime-type>
+  <mime-type type="model/obj">
+    <comment>Wavefront OBJ 3D model</comment>
+    <glob pattern="*.obj" weight="60"/>
+  </mime-type>
+  <mime-type type="application/x-fbx">
+    <comment>Autodesk FBX 3D model</comment>
+    <glob pattern="*.fbx"/>
+  </mime-type>
+  <mime-type type="model/stl">
+    <comment>STL 3D model</comment>
+    <glob pattern="*.stl"/>
+  </mime-type>
+  <mime-type type="application/x-ply">
+    <comment>PLY 3D model</comment>
+    <glob pattern="*.ply"/>
+  </mime-type>
+  <mime-type type="model/vnd.collada+xml">
+    <comment>COLLADA 3D model</comment>
+    <glob pattern="*.dae"/>
+  </mime-type>
+  <mime-type type="application/x-3ds">
+    <comment>3D Studio model</comment>
+    <glob pattern="*.3ds"/>
+  </mime-type>
+</mime-info>

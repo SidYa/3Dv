@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=3Dv
+Exec=3Dv 3dv-thumbnail %i %o --size %s
+MimeType=model/gltf-binary;model/gltf+json;model/obj;application/x-tgif;application/x-fbx;model/stl;model/x.stl-ascii;model/x.stl-binary;application/sla;application/x-ply;model/ply;model/vnd.collada+xml;application/x-3ds;image/x-3ds;

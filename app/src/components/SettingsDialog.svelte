@@ -2,9 +2,11 @@
   // Settings (O, or the gear in the title bar): applied at once and remembered, Close only
   // closes. Sections in a list on the left as in Farba; the last one shown is remembered.
   import { getVersion } from '@tauri-apps/api/app';
+  import { invoke } from '@tauri-apps/api/core';
   import Dialog from './Dialog.svelte';
   import Icon from './Icon.svelte';
   import Switch from './Switch.svelte';
+  import logo from '../../../core/icons/icon.png';
   import { prefs, type Lang, type Quality } from '../lib/prefs.svelte';
   import { theme, VIEWPORT, type ThemeMode } from '../lib/theme.svelte';
 
@@ -25,6 +27,7 @@
     { id: 'viewer', label: 'section_viewer', icon: 'cube' },
     { id: 'performance', label: 'section_performance', icon: 'speed' },
     { id: 'system', label: 'section_system', icon: 'window' },
+    { id: 'shortcuts', label: 'section_shortcuts', icon: 'keyboard' },
     { id: 'about', label: 'section_about', icon: 'info' },
   ] as const;
   type Section = (typeof SECTIONS)[number]['id'];
@@ -203,13 +206,8 @@
           </div>
           <button type="button" class="small" onclick={onsetdefault}>{t.set_default_button}</button>
         </div>
-      {:else}
-        <div class="about">
-          <div class="brand">3Dv <span class="ver">{version}</span></div>
-          <div class="hint">{t.about_text}</div>
-        </div>
+      {:else if section === 'shortcuts'}
         <div class="item column">
-          <div class="name">{t.hotkeys}</div>
           <dl>
             {#each HOTKEYS as [key, label] (key)}
               <dt><kbd>{key}</kbd></dt>
@@ -217,9 +215,31 @@
             {/each}
           </dl>
         </div>
-        <div class="item">
-          <div class="text"><div class="name">{t.licenses_title}</div></div>
-          <button type="button" class="small" onclick={onlicenses}>{t.licenses}</button>
+      {:else}
+        <!-- As Farba's About: logo, version, author; the donation line with PayPal on the
+             left and Licenses on the right. -->
+        <div class="item column about">
+          <div class="head">
+            <img src={logo} alt="" width="56" height="56" />
+            <div>
+              <div class="brand">3Dv</div>
+              {#if version}<div class="hint">{t.version} {version}</div>{/if}
+              <div class="hint">{t.about_text}</div>
+              <div class="hint">© 2026 Sergii Sidko</div>
+            </div>
+          </div>
+          <div class="donate">{t.donate_text}</div>
+          <div class="about-buttons">
+            <!-- The backend opens the fixed PayPal page (open_donate). -->
+            <button type="button" class="paypal" onclick={() => void invoke('open_donate').catch(() => {})}>
+              <Icon name="heart" size={15} />
+              PayPal
+            </button>
+            <button type="button" class="small with-icon" onclick={onlicenses}>
+              <Icon name="license" size={15} />
+              {t.licenses}
+            </button>
+          </div>
         </div>
       {/if}
     </div>
@@ -233,7 +253,7 @@
 <style>
   .layout {
     display: grid;
-    grid-template-columns: 156px 1fr;
+    grid-template-columns: 172px 1fr;
     gap: 16px;
     height: 360px;
   }
@@ -255,6 +275,7 @@
     background: transparent;
     color: var(--fg-dim);
     text-align: left;
+    white-space: nowrap;
   }
   nav button:hover {
     background: var(--hover);
@@ -274,6 +295,8 @@
     padding-right: 4px;
   }
   .item {
+    /* Scrolls with the page instead of being squeezed. */
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -350,24 +373,54 @@
     padding: 0 2px;
     background: transparent;
   }
+  .paypal {
+    display: inline-flex;
+    flex: none;
+    gap: 6px;
+    align-items: center;
+    height: 28px;
+    padding: 0 12px;
+    border: 1px solid var(--accent);
+    border-radius: var(--radius);
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+  .paypal:hover {
+    filter: brightness(1.1);
+  }
+  .head {
+    display: flex;
+    gap: 14px;
+    align-items: center;
+  }
+  .donate {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-soft);
+  }
+  .about-buttons {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 10px;
+  }
+  .with-icon {
+    display: inline-flex;
+    gap: 6px;
+    align-items: center;
+    height: 28px;
+  }
   .about {
-    padding: 6px 4px 10px;
+    padding: 14px;
   }
   .brand {
-    font-size: 22px;
+    font-size: 20px;
     font-weight: 600;
-  }
-  .ver {
-    margin-left: 6px;
-    color: var(--fg-faint);
-    font-size: 13px;
-    font-weight: 400;
   }
   dl {
     display: grid;
     grid-template-columns: max-content 1fr;
     gap: 6px 14px;
-    margin: 10px 0 2px;
+    margin: 2px 0;
   }
   dt,
   dd {

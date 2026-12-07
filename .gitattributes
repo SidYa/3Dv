@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Windows scripts need CRLF, shell scripts LF, wherever they are checked out.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh text eol=lf

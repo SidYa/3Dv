@@ -29,7 +29,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "appimage", "deb", "rpm", "dmg"],
+    "targets": ["nsis", "deb", "rpm", "dmg"],
     "icon": ["icons/icon.png", "icons/icon.ico"],
     "category": "GraphicsAndDesign",
     "publisher": "Sergii Sidko",
@@ -49,6 +49,6 @@
       { "ext": ["dae"], "name": "3Dv.Viewer", "description": "3D Model", "mimeType": "model/vnd.collada+xml" },
       { "ext": ["3ds"], "name": "3Dv.Viewer", "description": "3D Model", "mimeType": "application/x-3ds" }
     ],
-    "windows": { "nsis": { "installerIcon": "icons/icon.ico" } }
+    "windows": { "nsis": { "installerIcon": "icons/icon.ico", "installerHooks": "windows/hooks.nsh" } }
   }
 }

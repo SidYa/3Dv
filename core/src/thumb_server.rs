@@ -170,7 +170,8 @@ fn worker(mut pipe: Pipe, state: &State) {
 
 fn serve(pipe: &mut Pipe, state: &State) {
     let Ok((path, size)) = protocol::read_request(pipe) else { return };
-    match crate::native::render_rgba(Path::new(&path), size, state.software) {
+    // The theme is read per request: switching it needs no server restart.
+    match crate::native::render_rgba(Path::new(&path), size, state.software, crate::system_theme::is_light()) {
         Ok(mut pixels) => {
             // RGBA → BGRA, what a DIB section wants.
             for px in pixels.chunks_exact_mut(4) {

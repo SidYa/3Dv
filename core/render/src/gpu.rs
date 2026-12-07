@@ -17,7 +17,10 @@ use wgpu::util::DeviceExt;
 use crate::scene::{srgb_to_linear, AlphaMode, Framing, Image, Material, Scene, Shading, Side, Topology, Wrap};
 
 /// Thumbnail.svelte / scene.ts constants.
-const BACKGROUND: f64 = 0x1a as f64 / 255.0;
+/// The viewer's dark background (app.css), and white for thumbnails shown on
+/// a light system theme (Explorer and file managers draw them on white).
+const BACKGROUND_DARK: f64 = 0x1a as f64 / 255.0;
+const BACKGROUND_LIGHT: f64 = 1.0;
 const FOV_DEGREES: f32 = 60.0;
 const FRAME_PADDING: f32 = 1.08;
 const ENVIRONMENT_INTENSITY: f32 = 0.5;
@@ -165,6 +168,8 @@ pub struct Renderer {
     samplers: HashMap<(Wrap, Wrap), wgpu::Sampler>,
     max_buffer: u64,
     max_texture: u32,
+    /// The canvas grey level, sRGB-encoded (set_light_background).
+    background: f64,
     pub adapter: String,
 }
 
@@ -316,6 +321,7 @@ impl Renderer {
             samplers: HashMap::new(),
             max_buffer: limits.max_buffer_size,
             max_texture: limits.max_texture_dimension_2d,
+            background: BACKGROUND_DARK,
             adapter: format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type),
         })
     }
@@ -456,6 +462,11 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.mip_sampler) },
             ],
         })
+    }
+
+    /// Thumbnails on white (a light system theme) or on the viewer's dark grey.
+    pub fn set_light_background(&mut self, light: bool) {
+        self.background = if light { BACKGROUND_LIGHT } else { BACKGROUND_DARK };
     }
 
     /// Renders the scene into a `size`×`size` RGBA image (top row first).
@@ -716,7 +727,7 @@ impl Renderer {
         let hdr = msaa.format() == HDR_FORMAT;
         // The background: sRGB-encoded on the canvas, linear in the
         // transmission source.
-        let bg = if hdr { srgb_to_linear(BACKGROUND as f32) as f64 } else { BACKGROUND };
+        let bg = if hdr { srgb_to_linear(self.background as f32) as f64 } else { self.background };
         let msaa_view = msaa.create_view(&Default::default());
         let resolve_view = resolve.create_view(&wgpu::TextureViewDescriptor { base_mip_level: 0, mip_level_count: Some(1), ..Default::default() });
         let depth_view = depth.create_view(&Default::default());

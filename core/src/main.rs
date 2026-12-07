@@ -8,6 +8,7 @@ use tauri_plugin_dialog::{DialogExt, FilePath};
 mod thumb;
 mod assoc;
 mod native;
+mod system_theme;
 #[cfg(windows)]
 mod thumb_server;
 
@@ -44,6 +45,9 @@ struct ThumbnailRequest {
     input: String,
     output: String,
     software: bool,
+    size: u32,
+    /// --light / --dark; otherwise the system theme.
+    light: Option<bool>,
 }
 
 fn get_thumbnail_request(args: &[String]) -> Option<ThumbnailRequest> {
@@ -53,10 +57,27 @@ fn get_thumbnail_request(args: &[String]) -> Option<ThumbnailRequest> {
     let input = args.get(i + 1)?.clone();
     let output = args.get(i + 2)?.clone();
     let software = args.iter().any(|a| a == "--3dv-software");
+    // --size N: the freedesktop thumbnailer passes the size the file manager
+    // wants (%s: 128, 256, 512 or 1024).
+    let size = args
+        .iter()
+        .position(|a| a == "--size")
+        .and_then(|j| args.get(j + 1))
+        .and_then(|s| s.parse::<u32>().ok())
+        .map_or(native::THUMB_SIZE, |s| s.clamp(32, 1024));
+    let light = if args.iter().any(|a| a == "--light") {
+        Some(true)
+    } else if args.iter().any(|a| a == "--dark") {
+        Some(false)
+    } else {
+        None
+    };
     Some(ThumbnailRequest {
         input,
         output,
         software,
+        size,
+        light,
     })
 }
 
@@ -132,6 +153,16 @@ fn set_settings(app: AppHandle, patch: serde_json::Value) -> bool {
         }
     }
     written
+}
+
+/// The author's PayPal donation page (Settings > About), as in Farba. The
+/// address is fixed here, so the page cannot open arbitrary URLs.
+const DONATE_URL: &str = "https://www.paypal.com/donate/?business=sergiisidko%40gmail.com&currency_code=USD";
+
+#[tauri::command]
+fn open_donate(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(DONATE_URL, None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -300,7 +331,7 @@ async fn generate_thumbnail(file_path: String) -> Result<bool, ()> {
     }
     // Off the async runtime: loading and drawing block.
     let stored = tauri::async_runtime::spawn_blocking(move || {
-        native::render_png(&path, native::THUMB_SIZE, false)
+        native::render_png(&path, native::THUMB_SIZE, false, system_theme::is_light())
             .map(|png| thumb::store_thumbnail(&path, &png))
             .unwrap_or(false)
     })
@@ -309,17 +340,27 @@ async fn generate_thumbnail(file_path: String) -> Result<bool, ()> {
     Ok(stored)
 }
 
-// `3Dv.exe 3dv-thumbnail <model> <output.png> [--3dv-software]`: renders one
-// thumbnail and exits, without Tauri or a window. The Explorer provider
-// runs it when the thumbnail server is unavailable. Exit codes: 0 written,
-// 1 the renderer failed (worth a retry with --3dv-software), 2 the model
-// gives no picture.
+// `3Dv 3dv-thumbnail <model> <output.png> [--size N] [--light|--dark]
+// [--3dv-software]`: renders one thumbnail and exits, without Tauri or a
+// window. The Explorer provider runs it when the thumbnail server is
+// unavailable, and Linux file managers through the freedesktop thumbnailer
+// (linux/3dv.thumbnailer). The background follows the system theme unless
+// --light / --dark says otherwise. Exit codes: 0 written, 1 the renderer
+// failed, 2 the model gives no picture.
 fn run_thumbnail_cli(req: ThumbnailRequest) -> ! {
     let input = Path::new(&req.input);
     if !input.is_file() {
         std::process::exit(2);
     }
-    let code = match native::render_png(input, native::THUMB_SIZE, req.software) {
+    let light = req.light.unwrap_or_else(system_theme::is_light);
+    let mut result = native::render_png(input, req.size, req.software, light);
+    // A GPU that is there but fails (a file manager's sandbox without the
+    // device nodes, a driver error): once more on the software rasterizer.
+    if !req.software && result == Err(native::Failure::Renderer) {
+        native::reset();
+        result = native::render_png(input, req.size, true, light);
+    }
+    let code = match result {
         Ok(png) if thumb::write_file_atomic(Path::new(&req.output), &png) => 0,
         Ok(_) | Err(native::Failure::Renderer) => 1,
         Err(native::Failure::NoPicture) => 2,
@@ -341,6 +382,7 @@ fn run_app(initial: Option<String>) {
             show_open_dialog,
             load_model,
             file_size,
+            open_donate,
             generate_thumbnail,
             set_as_default
         ])

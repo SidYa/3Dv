@@ -16,3 +16,8 @@ A simple and fast 3D model viewer
 `W` wireframe <br>
 `G` grid <br>
 `F11` full screen
+
+**Thumbnails:** Windows Explorer (installed with 3Dv, turned on by *Set as default*) and
+Linux file managers (Nautilus, Nemo, Caja, Thunar...: the .deb / .rpm install a freedesktop
+thumbnailer). White background on a light system theme, dark on a dark one.
+`iconcache.bat` clears Explorer's thumbnail and icon caches to see them drawn again.

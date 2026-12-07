@@ -89,5 +89,8 @@
   "animation_pause": "Animation: paused",
   "info_format": "Format",
   "info_file": "File size",
-  "info_load": "Loaded in"
+  "info_load": "Loaded in",
+  "donate_text": "The author will be grateful for any donation.",
+  "version": "Version",
+  "section_shortcuts": "Shortcuts"
 }

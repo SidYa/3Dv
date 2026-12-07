@@ -89,5 +89,8 @@
   "animation_pause": "Анімація: пауза",
   "info_format": "Формат",
   "info_file": "Розмір файлу",
-  "info_load": "Завантажено за"
+  "info_load": "Завантажено за",
+  "donate_text": "Автор буде вдячний за будь-яку підтримку.",
+  "version": "Версія",
+  "section_shortcuts": "Гарячі клавіші"
 }

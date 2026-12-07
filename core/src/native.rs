@@ -66,8 +66,9 @@ pub fn warm_up(software: bool) {
     let _ = with_renderer(software, |_| Ok(()));
 }
 
-/// Renders `path` into RGBA8 pixels, `size`×`size`.
-pub fn render_rgba(path: &Path, size: u32, software: bool) -> Result<Vec<u8>, Failure> {
+/// Renders `path` into RGBA8 pixels, `size`×`size`, on white (`light`) or
+/// on the viewer's dark grey.
+pub fn render_rgba(path: &Path, size: u32, software: bool, light: bool) -> Result<Vec<u8>, Failure> {
     // The device takes longer to create than most models take to load:
     // without one yet, create it while the model loads. (A held lock means
     // another thread is already at it.)
@@ -91,7 +92,20 @@ pub fn render_rgba(path: &Path, size: u32, software: bool) -> Result<Vec<u8>, Fa
             return Err(Failure::NoPicture);
         }
     };
-    with_renderer(software, |r| match dv3_render::render(r, &prepared, size) {
+    with_renderer(software, |r| {
+        r.set_light_background(light);
+        render_prepared(r, &prepared, size, path)
+    })
+}
+
+/// Drops the process renderer, so the next request creates a new one (the
+/// CLI's retry on the software rasterizer).
+pub fn reset() {
+    *renderer_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn render_prepared(r: &mut Renderer, prepared: &dv3_render::Prepared, size: u32, path: &Path) -> Result<Vec<u8>, Failure> {
+    match dv3_render::render(r, prepared, size) {
         Ok(t) => Ok(t.rgba),
         Err(e) => {
             if cfg!(debug_assertions) {
@@ -102,11 +116,11 @@ pub fn render_rgba(path: &Path, size: u32, software: bool) -> Result<Vec<u8>, Fa
                 _ => Err(Failure::Renderer),
             }
         }
-    })
+    }
 }
 
 /// Renders `path` into a PNG.
-pub fn render_png(path: &Path, size: u32, software: bool) -> Result<Vec<u8>, Failure> {
-    let rgba = render_rgba(path, size, software)?;
+pub fn render_png(path: &Path, size: u32, software: bool, light: bool) -> Result<Vec<u8>, Failure> {
+    let rgba = render_rgba(path, size, software, light)?;
     dv3_render::encode_png(&rgba, size, size).ok_or(Failure::Renderer)
 }

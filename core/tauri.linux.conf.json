@@ -3,6 +3,20 @@
   "bundle": {
     "resources": {
       "../thumbnail-provider/build/3DvThumb.dll": null
+    },
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/thumbnailers/3dv.thumbnailer": "linux/3dv.thumbnailer",
+          "/usr/share/mime/packages/3dv.xml": "linux/3dv-mime.xml"
+        }
+      },
+      "rpm": {
+        "files": {
+          "/usr/share/thumbnailers/3dv.thumbnailer": "linux/3dv.thumbnailer",
+          "/usr/share/mime/packages/3dv.xml": "linux/3dv-mime.xml"
+        }
+      }
     }
   }
 }
