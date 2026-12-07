@@ -19,3 +19,5 @@ A simple and fast 3D model viewer
 Linux file managers (Nautilus, Nemo, Caja, Thunar...: the .deb / .rpm install a freedesktop
 thumbnailer). White background on a light system theme, dark on a dark one.
 `iconcache.bat` clears Explorer's thumbnail and icon caches to see them drawn again.
+
+<img width="904" height="684" alt="Cossack" src="https://github.com/user-attachments/assets/17bf3ef5-347a-4138-bcc2-25c141ceceba" />
