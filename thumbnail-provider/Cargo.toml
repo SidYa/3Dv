@@ -1,6 +1,6 @@
 [package]
 name = "dv3-thumbnail-provider"
-version = "1.0.0"
+version = "1.1.0"
 description = "Windows Explorer thumbnail handler of 3Dv"
 license = "GPL-3.0-only"
 edition = "2021"
