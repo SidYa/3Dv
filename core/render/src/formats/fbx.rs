@@ -324,11 +324,11 @@ fn texture(t: &ufbx::Texture, textures: &mut Textures, scene: &mut Scene) -> Opt
     };
     let key = format!("fbx-texture-{}", t.element.element_id);
     let image = if !t.content.is_empty() {
-        textures.load_bytes(scene, &key, &t.content, Missing::Black)
+        textures.load_bytes(scene, &key, &t.content, Missing::Drop)
     } else {
         let content = t.video.as_ref().map(|v| &v.content).filter(|c| !c.is_empty());
         match content {
-            Some(bytes) => textures.load_bytes(scene, &key, bytes, Missing::Black),
+            Some(bytes) => textures.load_bytes(scene, &key, bytes, Missing::Drop),
             None => {
                 // RelativeFilename || Filename, appended to the model directory.
                 let rel = if !t.relative_filename.is_empty() { &*t.relative_filename } else { &*t.filename };

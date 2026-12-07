@@ -12,15 +12,16 @@ use std::path::{Path, PathBuf};
 
 use crate::scene::{Image, Scene};
 
-/// What happens to a texture that cannot be shown. three's TextureLoader
-/// hands out a texture that never receives an image when the file is missing
-/// or the browser cannot decode it; WebGL samples such a texture as black,
-/// so that is what the viewer shows. GLTFLoader instead drops the map - and
-/// it is also the one loader with a KTX2 (Basis Universal) decoder, so
-/// `Skip` sources may be KTX2.
+/// What happens to a texture that cannot be shown: the map is dropped and
+/// the material shows its own colour. (three's TextureLoader would hand out
+/// a texture that never receives an image, which WebGL samples as black: a
+/// model whose texture files are missing became a black silhouette. The
+/// viewer drops such maps too, see dropFailedTextures in loaders.ts.)
+/// GLTFLoader is the one loader with a KTX2 (Basis Universal) decoder, so
+/// `Skip` sources may be KTX2 and `Drop` ones may not.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
-    Black,
+    Drop,
     Skip,
 }
 
@@ -43,7 +44,6 @@ pub struct Textures {
     max_size: u32,
     by_path: HashMap<(PathBuf, bool, bool), Option<usize>>,
     by_key: HashMap<String, Option<usize>>,
-    black: Option<usize>,
     pending: Vec<Pending>,
     /// Record references instead of decoding (Textures::references).
     references: bool,
@@ -56,7 +56,6 @@ impl Textures {
             max_size: max_size.max(16),
             by_path: HashMap::new(),
             by_key: HashMap::new(),
-            black: None,
             pending: Vec::new(),
             references: false,
         }
@@ -71,10 +70,10 @@ impl Textures {
 
     /// A texture referenced from the model by a path relative to it, loaded
     /// the way three's TextureLoader would: only formats a browser decodes
-    /// (plus TGA where the loader brings TGALoader, `tga`), and black when
-    /// that fails.
+    /// (plus TGA where the loader brings TGALoader, `tga`); none when that
+    /// fails.
     pub fn load(&mut self, scene: &mut Scene, reference: &str, tga: bool) -> Option<usize> {
-        self.load_with(scene, reference, tga, Missing::Black)
+        self.load_with(scene, reference, tga, Missing::Drop)
     }
 
     pub fn load_with(&mut self, scene: &mut Scene, reference: &str, tga: bool, missing: Missing) -> Option<usize> {
@@ -88,8 +87,9 @@ impl Textures {
             self.by_key.insert(key, Some(image));
             return Some(image);
         }
-        let Some(path) = self.resolve(reference) else { return self.fallback(scene, missing) };
-        let key = (path.clone(), tga, missing == Missing::Black);
+        // No file: no map (see Missing).
+        let Some(path) = self.resolve(reference) else { return None };
+        let key = (path.clone(), tga, missing == Missing::Drop);
         if let Some(cached) = self.by_path.get(&key) {
             return *cached;
         }
@@ -115,16 +115,8 @@ impl Textures {
         image
     }
 
-    fn fallback(&mut self, scene: &mut Scene, missing: Missing) -> Option<usize> {
-        match missing {
-            Missing::Skip => None,
-            Missing::Black => Some(*self.black.get_or_insert_with(|| scene.add_image(Image { width: 1, height: 1, rgba: vec![0, 0, 0, 255] }))),
-        }
-    }
-
     /// Decodes every image the loader asked for, on all cores. A failed
-    /// image stays black, or - for GLTFLoader's semantics - is removed from
-    /// the materials that use it.
+    /// image is removed from the materials that use it (see Missing).
     pub fn finish(&mut self, scene: &mut Scene) {
         let pending = std::mem::take(&mut self.pending);
         if pending.is_empty() {
@@ -160,8 +152,6 @@ impl Textures {
             let p = &pending[i];
             match decoded {
                 Some(img) => scene.images[p.image] = img,
-                // The slot already holds a black pixel.
-                None if p.missing == Missing::Black => {}
                 None => dropped.push(p.image),
             }
         }

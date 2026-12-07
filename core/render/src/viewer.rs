@@ -21,8 +21,9 @@ use crate::texture::Textures;
 
 /// Formats the viewer loads through Rust: the ones whose three.js parsers
 /// are slow on large files. FBX keeps FBXLoader for everything but reading
-/// the file and building geometry (see viewer_fbx.rs).
-pub const VIEWER_EXTENSIONS: &[&str] = &["obj", "ply", "stl", "fbx"];
+/// the file and building geometry (see viewer_fbx.rs). Collada goes through
+/// Rust only without animations, which ColladaLoader alone plays.
+pub const VIEWER_EXTENSIONS: &[&str] = &["obj", "ply", "stl", "fbx", "dae", "3ds"];
 
 /// An f32 as the shortest decimal that reads back as it (0.65, not
 /// 0.6499999761581421), the value three's JS constant would have been.
@@ -65,13 +66,35 @@ pub fn load(path: &Path) -> Result<Vec<u8>, LoadError> {
     if ext == "stl" && formats::stl_is_binary(path)? {
         return Err(LoadError::Unsupported("binary STL".into()));
     }
+    if ext == "dae" && dae_has_animations(path)? {
+        return Err(LoadError::Unsupported("animated Collada".into()));
+    }
     let mut scene = formats::load_with(path, Textures::references(path))?;
     // ensureNormals() as loaders.ts does it; framing is the viewer's job.
     let _ = scene.finish();
-    Ok(encode(&scene))
+    Ok(encode(&scene, &Textures::references(path)))
 }
 
-fn encode(scene: &Scene) -> Vec<u8> {
+/// Whether a Collada file has animation channels for ColladaLoader to play.
+fn dae_has_animations(path: &Path) -> Result<bool, LoadError> {
+    let bytes = std::fs::read(path)?;
+    Ok(find(&bytes, b"<library_animations").is_some_and(|at| find(&bytes[at..], b"<channel").is_some()))
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    let mut from = 0;
+    while let Some(i) = haystack[from..].iter().position(|&b| b == first) {
+        let at = from + i;
+        if haystack[at + 1..].starts_with(rest) {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+fn encode(scene: &Scene, files: &Textures) -> Vec<u8> {
     let mut blob = Blob { data: Vec::new() };
     let mut meshes = Vec::with_capacity(scene.meshes.len());
     for m in &scene.meshes {
@@ -104,7 +127,7 @@ fn encode(scene: &Scene) -> Vec<u8> {
         }
         meshes.push(mesh);
     }
-    let materials: Vec<Value> = scene.materials.iter().map(|m| material(m, scene)).collect();
+    let materials: Vec<Value> = scene.materials.iter().map(|m| material(m, scene, files)).collect();
     let header = json!({ "meshes": meshes, "materials": materials }).to_string();
     let mut out = Vec::with_capacity(8 + header.len() + 3 + blob.data.len());
     out.extend_from_slice(b"3DVG");
@@ -117,7 +140,7 @@ fn encode(scene: &Scene) -> Vec<u8> {
     out
 }
 
-fn material(m: &Material, scene: &Scene) -> Value {
+fn material(m: &Material, scene: &Scene, files: &Textures) -> Value {
     let mut v = json!({
         "type": match m.shading {
             Shading::Standard => "standard",
@@ -160,7 +183,7 @@ fn material(m: &Material, scene: &Scene) -> Value {
     ];
     let mut out = serde_json::Map::new();
     for (name, t) in maps {
-        if let Some(t) = t.and_then(|t| texture(&t, scene)) {
+        if let Some(t) = t.and_then(|t| texture(&t, scene, files)) {
             out.insert(name.to_string(), t);
         }
     }
@@ -168,8 +191,12 @@ fn material(m: &Material, scene: &Scene) -> Value {
     v
 }
 
-fn texture(t: &TextureRef, scene: &Scene) -> Option<Value> {
+fn texture(t: &TextureRef, scene: &Scene, files: &Textures) -> Option<Value> {
     let source = scene.image_references.get(&t.image)?;
+    // The file on disk when it is there: the viewer then asks for exactly
+    // it, whatever spelling (backslashes, %-escapes, absolute) the model
+    // used. Otherwise the reference as written, which three resolves.
+    let path = files.resolve(source).map(|p| p.to_string_lossy().into_owned());
     let wrap = |w: Wrap| match w {
         Wrap::Repeat => 1000,
         Wrap::Clamp => 1001,
@@ -177,6 +204,7 @@ fn texture(t: &TextureRef, scene: &Scene) -> Option<Value> {
     };
     Some(json!({
         "source": source,
+        "path": path,
         "channel": t.uv_set,
         "wrapS": wrap(t.wrap_u),
         "wrapT": wrap(t.wrap_v),

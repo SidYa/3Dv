@@ -3,7 +3,7 @@
 // (same as in Hyper and Farba).
 //
 //   origin   projects 3Dv's code is ported from
-//   bundled  decoders shipped next to the UI (public/draco, public/basis) or inlined
+//   bundled  decoders shipped with three.js next to the UI or inlined
 //   rust     crates compiled into the app for the build target (CARGO_BUILD_TARGET,
 //            else this OS: Windows MSVC / Linux GNU)
 //   js       npm packages bundled into the UI (production deps + the Svelte runtime)
@@ -147,7 +147,7 @@ const manual = [
     version: '',
     license: 'Apache-2.0',
     repository: 'https://github.com/google/draco',
-    note: 'Decoder of Draco-compressed glTF meshes (public/draco, shipped with three.js).',
+    note: 'Decoder of Draco-compressed glTF meshes (shipped with three.js).',
     texts: [],
   },
   {
@@ -156,7 +156,7 @@ const manual = [
     version: '',
     license: 'Apache-2.0',
     repository: 'https://github.com/BinomialLLC/basis_universal',
-    note: 'Transcoder of KTX2 / Basis textures in glTF files (public/basis, shipped with three.js).',
+    note: 'Transcoder of KTX2 / Basis textures in glTF files (shipped with three.js).',
     texts: [],
   },
   {

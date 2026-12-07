@@ -20,10 +20,27 @@ function fbxNative(): Plugin {
   }
 }
 
+// DRACOLoader names two decoder builds by URL, and Vite ships every file so
+// named. loaders.ts always picks the glTF-only one (DRACO_GLTF_CONFIG); the
+// general build (~1 MB of JS and WASM) is never fetched, so its URLs go.
+const DRACO_LOADER = /three[\\/]examples[\\/]jsm[\\/]loaders[\\/]DRACOLoader\.js$/
+const DRACO_GENERAL = /new URL\( '\.\.\/libs\/draco\/draco_(decoder\.wasm|wasm_wrapper\.js|decoder\.js)', import\.meta\.url \)\.toString\(\)/g
+function dracoGltfOnly(): Plugin {
+  return {
+    name: '3dv-draco-gltf-only',
+    transform(code, id) {
+      if (!DRACO_LOADER.test(id.split('?')[0])) return
+      const out = code.replace(DRACO_GENERAL, "''")
+      if (out === code) this.warn('DRACOLoader changed: the general decoder build is shipped again')
+      return { code: out, map: null }
+    },
+  }
+}
+
 // https://v2.tauri.app/start/frontend/vite/
 export default defineConfig({
-  plugins: [svelte(), fbxNative()],
-  optimizeDeps: { exclude: ['three/examples/jsm/loaders/FBXLoader.js'] },
+  plugins: [svelte(), fbxNative(), dracoGltfOnly()],
+  optimizeDeps: { exclude: ['three/examples/jsm/loaders/FBXLoader.js', 'three/examples/jsm/loaders/DRACOLoader.js'] },
   clearScreen: false,
   server: {
     port: 1440,

@@ -1,151 +1,136 @@
-body, html {
-    margin: 0;
-    padding: 0;
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-    background-color: #1a1a1a;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    color: white;
+/* Design tokens. Components take every colour from here. `data-theme` on <html> is set
+   before the first paint by /theme-boot.js and kept in sync by lib/theme.svelte.ts. */
+
+:root {
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --font-size: 13px;
+  --radius: 6px;
+  --titlebar-h: 32px;
+  --close-hover: #c42b1c;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-app: #1a1a1a;
+  --bg-panel: #262626;
+  --bg-popup: #2c2c2c;
+  --bg-input: #1c1c1c;
+  --bg-glass: rgba(30, 30, 30, 0.72);
+  --border: #141414;
+  --border-soft: #3c3c3c;
+  --fg: #e6e6e6;
+  --fg-dim: #a3a3a3;
+  --fg-faint: #6f6f6f;
+  --hover: rgba(255, 255, 255, 0.08);
+  --pressed: rgba(255, 255, 255, 0.14);
+  --accent: #4b9be8;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(75, 155, 232, 0.26);
+  --link: #8ab4f8;
+  --danger: #e5534b;
+  --shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  --backdrop: rgba(0, 0, 0, 0.5);
+  --drop-veil: rgba(0, 0, 0, 0.45);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-app: #e3e4e6;
+  --bg-panel: #f4f4f5;
+  --bg-popup: #ffffff;
+  --bg-input: #ffffff;
+  --bg-glass: rgba(250, 250, 251, 0.74);
+  --border: #c4c4c4;
+  --border-soft: #d9d9dc;
+  --fg: #1d1d1f;
+  --fg-dim: #57575c;
+  --fg-faint: #9a9a9f;
+  --hover: rgba(0, 0, 0, 0.06);
+  --pressed: rgba(0, 0, 0, 0.12);
+  --accent: #1f6fd1;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(31, 111, 209, 0.18);
+  --link: #1f6fd1;
+  --danger: #c62828;
+  --shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
+  --backdrop: rgba(0, 0, 0, 0.22);
+  --drop-veil: rgba(255, 255, 255, 0.35);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-app);
+  color: var(--fg);
+  font: var(--font-size) / 1.4 var(--font);
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
 }
 
 #app {
-    position: relative;
-    width: 100%;
-    height: 100%;
+  position: relative;
+  width: 100%;
+  height: 100%;
 }
 
-#canvas-container {
-    width: 100%;
-    height: 100%;
+button {
+  font: inherit;
+  color: inherit;
 }
 
-#drop-zone {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    background: rgba(0, 0, 0, 0.5);
-    z-index: 10;
-    cursor: pointer;
-    transition: background 0.3s;
+button,
+select,
+input[type="checkbox"],
+input[type="color"],
+[role="button"],
+[role="radio"] {
+  cursor: pointer;
+}
+:disabled {
+  cursor: default;
 }
 
-#drop-zone.drag-over {
-    background: rgba(0, 0, 0, 0.8);
-    border: 2px dashed #444;
+input,
+select {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-input);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
 }
 
-#drop-message {
-    text-align: center;
-    pointer-events: none;
+input:focus-visible,
+select:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
 }
 
 .hidden {
-    display: none !important;
+  display: none !important;
 }
 
-#options-overlay {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background: rgba(0, 0, 0, 0.8);
-    z-index: 20;
-    display: flex;
-    justify-content: center;
-    align-items: center;
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
 }
-
-.options-content {
-    background: #333;
-    padding: 20px;
-    border-radius: 8px;
-    width: 300px;
+::-webkit-scrollbar-thumb {
+  background: var(--border-soft);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
 }
-
-.option-item {
-    margin: 10px 0;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-}
-
-#loading-overlay {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background: rgba(0, 0, 0, 0.5);
-    z-index: 15;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-}
-
-.loading-content {
-    background: #444;
-    padding: 10px 20px;
-    border-radius: 4px;
-}
-
-#toast {
-    position: absolute;
-    left: 50%;
-    bottom: 32px;
-    transform: translateX(-50%);
-    max-width: 70%;
-    padding: 10px 18px;
-    border-radius: 6px;
-    background: rgba(20, 20, 20, 0.92);
-    border: 1px solid #444;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
-    font-size: 13px;
-    text-align: center;
-    z-index: 30;
-    pointer-events: none;
-}
-
-#loading-progress {
-    margin: 6px 0 0;
-    font-size: 12px;
-    color: #bbb;
-    text-align: center;
-    min-height: 15px;
-}
-
-#info-panel {
-    position: absolute;
-    left: 12px;
-    bottom: 12px;
-    padding: 8px 12px;
-    border-radius: 6px;
-    background: rgba(20, 20, 20, 0.82);
-    border: 1px solid #3a3a3a;
-    font-size: 12px;
-    line-height: 1.55;
-    z-index: 12;
-    pointer-events: none;
-    min-width: 168px;
-}
-
-.info-row {
-    display: flex;
-    justify-content: space-between;
-    gap: 14px;
-}
-
-.info-row span {
-    color: #999;
-}
-
-.info-row b {
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
+::-webkit-scrollbar-track {
+  background: transparent;
 }

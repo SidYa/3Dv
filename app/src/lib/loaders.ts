@@ -19,6 +19,7 @@ const LOADER_MODULES = {
     stl: () => import('three/examples/jsm/loaders/STLLoader.js'),
     ply: () => import('three/examples/jsm/loaders/PLYLoader.js'),
     dae: () => import('three/examples/jsm/loaders/ColladaLoader.js'),
+    tga: () => import('three/examples/jsm/loaders/TGALoader.js'),
     tds: () => import('three/examples/jsm/loaders/TDSLoader.js')
 };
 
@@ -94,6 +95,50 @@ function isTextureReady(tex: any) {
     return true;
 }
 
+// A texture whose file is missing or undecodable never receives an image,
+// and WebGL samples it as black: a model shipped without its texture files
+// became a black silhouette. TextureLoader (which FBXLoader, ColladaLoader,
+// TDSLoader, MTLLoader and the native path use) marks such textures, and
+// dropFailedTextures removes them from the materials, which then show
+// their own colours. The native thumbnails do the same (texture.rs,
+// Missing). GLTFLoader already drops failed maps itself.
+let onTextureFailed: (() => void) | null = null;
+
+export function setTextureFailureListener(listener: (() => void) | null) {
+    onTextureFailed = listener;
+}
+
+const textureLoaderLoad = THREE.TextureLoader.prototype.load;
+THREE.TextureLoader.prototype.load = function (url, onLoad, onProgress, onError) {
+    const texture: THREE.Texture<HTMLImageElement> = textureLoaderLoad.call(this, url, onLoad, onProgress, (error: unknown) => {
+        texture.userData.failed = true;
+        onError?.(error);
+        onTextureFailed?.();
+    });
+    return texture;
+};
+
+/** Removes failed textures from the model's materials; true when one was. */
+export function dropFailedTextures(model: THREE.Object3D) {
+    let dropped = false;
+    model.traverse((child: any) => {
+        if (!child.material) return;
+        const materials = Array.isArray(child.material) ? child.material : [child.material];
+        for (const material of materials) {
+            if (!material) continue;
+            for (const key of Object.keys(material)) {
+                const value = material[key];
+                if (value && value.isTexture && value.userData?.failed) {
+                    material[key] = null;
+                    material.needsUpdate = true;
+                    dropped = true;
+                }
+            }
+        }
+    });
+    return dropped;
+}
+
 export function areTexturesReady(model: THREE.Object3D) {
     let ready = true;
     model.traverse((child: any) => {
@@ -117,14 +162,16 @@ let dracoLoader: any = null;
 let ktx2Loader: any = null;
 
 async function getGLTFLoader(glRenderer?: THREE.WebGLRenderer) {
-    const [{ GLTFLoader }, { DRACOLoader }, { KTX2Loader }, { MeshoptDecoder }] = await LOADER_MODULES.gltf();
+    const [{ GLTFLoader }, { DRACOLoader, DRACO_GLTF_CONFIG }, { KTX2Loader }, { MeshoptDecoder }] = await LOADER_MODULES.gltf();
+    // The decoders three.js bundles with its loaders (Vite emits them as
+    // assets): Draco's glTF-only build, smaller and quicker to start than
+    // the general one, and the Basis transcoder of this very three version.
     if (!dracoLoader) {
         dracoLoader = new DRACOLoader();
-        dracoLoader.setDecoderPath(new URL('draco/', self.location.href).href);
+        dracoLoader.setDecoderPath(DRACO_GLTF_CONFIG);
     }
     if (!ktx2Loader) {
         ktx2Loader = new KTX2Loader();
-        ktx2Loader.setTranscoderPath(new URL('basis/', self.location.href).href);
         if (glRenderer) ktx2Loader.detectSupport(glRenderer);
     }
     const loader = new GLTFLoader();
@@ -156,9 +203,9 @@ async function loadOBJ(filePath: string, url: string, resolve: (object: THREE.Gr
 }
 
 // --- Rust fast path -----------------------------------------------------------
-// OBJ, PLY and STL are parsed by the Rust ports of these very loaders
-// (core/render, command load_model): several times faster on large files and
-// off the UI thread. The answer is one binary blob - "3DVG", the JSON length,
+// OBJ, PLY, STL, 3DS and Collada without animations are parsed by the Rust
+// ports of these very loaders (core/render, command load_model): several
+// times faster on large files and off the UI thread. The answer is one binary blob - "3DVG", the JSON length,
 // the JSON describing meshes and materials, then the vertex data the typed
 // arrays below view without copying. Textures load through TextureLoader
 // exactly as the three.js loaders would.
@@ -166,7 +213,7 @@ async function loadOBJ(filePath: string, url: string, resolve: (object: THREE.Gr
 // Binary FBX comes back as a "3DVF" blob instead: the file's nodes and the
 // finished mesh buffers, from which FBXLoader's own code builds the rest
 // (parseNativeFBX, appended to FBXLoader by vite.config.ts).
-const NATIVE_FORMATS = ['.obj', '.ply', '.stl', '.fbx'];
+const NATIVE_FORMATS = ['.obj', '.ply', '.stl', '.fbx', '.dae', '.3ds'];
 const NATIVE_MAGIC = 0x47564433; // "3DVG"
 const NATIVE_FBX_MAGIC = 0x46564433; // "3DVF"
 
@@ -189,9 +236,11 @@ function nativeMaterial(def: any, topology: string, dir: string, textures: Map<s
         const key = t.source + (srgb ? ':srgb' : '') + ':' + t.matrix.join(',') + ':' + t.wrapS + t.wrapT + t.channel;
         let tex = textures.get(key);
         if (!tex) {
-            // As MTLLoader / TDSLoader resolve them: the model folder plus the
-            // reference as written.
-            tex = textures.get('loader').load(isRemote(t.source) ? t.source : dir + t.source);
+            // The file Rust found on disk; otherwise, as MTLLoader / TDSLoader
+            // resolve them, the model folder plus the reference as written.
+            const url = t.path ? toModelUrl(t.path) : isRemote(t.source) ? t.source : dir + t.source;
+            const tga = /\.tga$/i.test(t.path || t.source) && textures.get('tga');
+            tex = (tga || textures.get('loader')).load(url);
             if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
             tex.wrapS = t.wrapS;
             tex.wrapT = t.wrapT;
@@ -251,7 +300,7 @@ function nativeMaterial(def: any, topology: string, dir: string, textures: Map<s
 }
 
 // Builds the three.js objects the matching three loader would have built.
-function buildNative(buffer: ArrayBuffer, filePath: string) {
+async function buildNative(buffer: ArrayBuffer, filePath: string) {
     const view = new DataView(buffer);
     if (view.getUint32(0, true) !== NATIVE_MAGIC) throw new Error('bad native model');
     const jsonLength = view.getUint32(4, true);
@@ -261,6 +310,13 @@ function buildNative(buffer: ArrayBuffer, filePath: string) {
     const uints = ([offset, length]: [number, number]) => new Uint32Array(buffer, base + offset, length / 4);
     const dir = toModelUrl(pathUtils.dirname(filePath)) + '/';
     const textures = new Map<string, any>([['loader', new THREE.TextureLoader()]]);
+    // Browsers cannot decode TGA, which Collada and 3DS files often reference.
+    const usesTga = header.materials.some((m: any) =>
+        Object.values(m.maps ?? {}).some((t: any) => /\.tga$/i.test(t.path || t.source)));
+    if (usesTga) {
+        const { TGALoader } = await LOADER_MODULES.tga();
+        textures.set('tga', new TGALoader());
+    }
     const materials = new Map<string, any>();
     const material = (index: number, topology: string) => {
         const key = index + ':' + topology;
@@ -300,7 +356,7 @@ async function loadNative(filePath: string) {
             const base = THREE.LoaderUtils.extractUrlBase(toModelUrl(filePath));
             return fbx.parseNativeFBX(new fbx.FBXLoader(), buffer, base);
         }
-        return buildNative(buffer, filePath);
+        return await buildNative(buffer, filePath);
     } catch (e) {
         console.warn('Native loader unavailable, using three.js:', e);
         return null;

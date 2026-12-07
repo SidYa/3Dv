@@ -29,10 +29,14 @@ use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, Disc
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
-/// Parallel model loads. Drawing itself is one at a time.
-const WORKERS: usize = 4;
-/// Quit after this long without a request.
-const IDLE_EXIT: Duration = Duration::from_secs(30);
+/// Parallel model loads. Drawing itself is one at a time. Explorer asks
+/// for a folder's thumbnails several at once, and parsing is the part that
+/// scales with cores.
+const WORKERS: usize = 8;
+/// Quit after this long without a request. Starting over costs a GPU device
+/// and shader compiles (most of a second), so the server outlives a pause
+/// between two folders.
+const IDLE_EXIT: Duration = Duration::from_secs(120);
 
 struct Pipe(HANDLE);
 

@@ -104,19 +104,53 @@ fn get_settings(app: AppHandle) -> serde_json::Value {
     }
 }
 
+/// Serialises read-modify-write of settings.json between windows.
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+
 #[tauri::command]
 fn set_settings(app: AppHandle, patch: serde_json::Value) -> bool {
     let path = match settings_path(&app) {
         Some(p) => p,
         None => return false,
     };
-    let mut current = read_settings_file(&path);
-    if let (Some(dst), Some(src)) = (current.as_object_mut(), patch.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
+    let written = {
+        let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = read_settings_file(&path);
+        if let (Some(dst), Some(src)) = (current.as_object_mut(), patch.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        write_settings_atomic(&path, &current)
+    };
+    // Every viewer window follows a change made in one of them (theme,
+    // background, grid...). lastDir is the open dialog's own business.
+    if let Some(src) = patch.as_object() {
+        let shared: serde_json::Map<_, _> = src.iter().filter(|(k, _)| k.as_str() != "lastDir").map(|(k, v)| (k.clone(), v.clone())).collect();
+        if !shared.is_empty() {
+            let _ = app.emit("settings-changed", serde_json::Value::Object(shared));
         }
     }
-    write_settings_atomic(&path, &current)
+    written
+}
+
+#[tauri::command]
+fn file_size(path: String) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|m| m.len())
+}
+
+// Window backgrounds before the page paints, per theme (app.css --bg-app).
+const BACKGROUND_DARK: tauri::window::Color = tauri::window::Color(0x1a, 0x1a, 0x1a, 0xff);
+const BACKGROUND_LIGHT: tauri::window::Color = tauri::window::Color(0xe3, 0xe4, 0xe6, 0xff);
+
+/// The theme setting: Some(true) dark, Some(false) light, None the system's.
+fn theme_setting(app: &AppHandle) -> Option<bool> {
+    let settings = settings_path(app).map(|p| read_settings_file(&p))?;
+    match settings.get("theme").and_then(|v| v.as_str()) {
+        Some("dark") => Some(true),
+        Some("light") => Some(false),
+        _ => None,
+    }
 }
 
 #[tauri::command]
@@ -169,17 +203,30 @@ fn create_viewer_window(app: &AppHandle) {
             n += 1;
         }
     };
-    match tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
+    let dark = theme_setting(app);
+    let builder = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
         .title("3Dv")
         .inner_size(900.0, 680.0)
         .min_inner_size(400.0, 300.0)
+        // No system frame: the page draws its own title bar and window
+        // buttons (TitleBar.svelte, as in Hyper).
+        .decorations(false)
         // The viewer's own background, so the window never flashes white
         // before the page paints.
-        .background_color(tauri::window::Color(0x1a, 0x1a, 0x1a, 0xff))
-        .visible(false)
-        .build()
-    {
+        .background_color(if dark == Some(false) { BACKGROUND_LIGHT } else { BACKGROUND_DARK })
+        .visible(false);
+    let builder = match dark {
+        Some(true) => builder.theme(Some(tauri::Theme::Dark)),
+        Some(false) => builder.theme(Some(tauri::Theme::Light)),
+        None => builder,
+    };
+    match builder.build() {
         Ok(win) => {
+            // Following the system: its theme is only known once the
+            // window exists.
+            if dark.is_none() && matches!(win.theme(), Ok(tauri::Theme::Light)) {
+                let _ = win.set_background_color(Some(BACKGROUND_LIGHT));
+            }
             // The page shows the window after its first frame (App.svelte,
             // revealWindow); this is the safety net if it is slower or fails.
             std::thread::spawn(move || {
@@ -293,6 +340,7 @@ fn run_app(initial: Option<String>) {
             get_initial_file,
             show_open_dialog,
             load_model,
+            file_size,
             generate_thumbnail,
             set_as_default
         ])

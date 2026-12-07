@@ -322,16 +322,41 @@ impl Renderer {
 
     /// Compiles the pipelines nearly every model needs, so the first
     /// thumbnail does not wait for them.
+    /// Opaque meshes, and the blended variant transparent materials take
+    /// (three keeps depthWrite on for them), compiled side by side.
     pub fn warm_up(&mut self) {
-        self.pipeline(PipelineKey { topology: 0, transmission: false, blend: Blend::None, depth_write: true, hdr: false });
+        let opaque = PipelineKey { topology: 0, transmission: false, blend: Blend::None, depth_write: true, hdr: false };
+        self.ensure_pipelines(&[opaque, PipelineKey { blend: Blend::Normal, ..opaque }]);
     }
 
-    fn pipeline(&mut self, key: PipelineKey) -> &wgpu::RenderPipeline {
-        if !self.pipelines.contains_key(&key) {
-            let p = self.create_pipeline(key);
-            self.pipelines.insert(key, p);
+    /// Compiles the pipelines of `keys` not built yet. Each one is a shader
+    /// compile of a few hundred milliseconds on DX12 (FXC), so a model that
+    /// needs several variants gets them on parallel threads, in the time of
+    /// one, instead of one after another.
+    fn ensure_pipelines(&mut self, keys: &[PipelineKey]) {
+        let mut missing: Vec<PipelineKey> = Vec::new();
+        for k in keys {
+            if !self.pipelines.contains_key(k) && !missing.contains(k) {
+                missing.push(*k);
+            }
         }
-        &self.pipelines[&key]
+        match missing.len() {
+            0 => {}
+            1 => {
+                let p = self.create_pipeline(missing[0]);
+                self.pipelines.insert(missing[0], p);
+            }
+            _ => {
+                let this = &*self;
+                let built: Vec<(PipelineKey, wgpu::RenderPipeline)> = std::thread::scope(|s| {
+                    let handles: Vec<_> = missing.iter().map(|&k| s.spawn(move || (k, this.create_pipeline(k)))).collect();
+                    // A panic in a worker resurfaces here, where callers
+                    // already catch renderer panics.
+                    handles.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+                });
+                self.pipelines.extend(built);
+            }
+        }
     }
 
     fn create_pipeline(&self, key: PipelineKey) -> wgpu::RenderPipeline {
@@ -648,10 +673,9 @@ impl Renderer {
                 let group = self.material_group(scene, d.material, d.pass, topology, &mut cache.textures);
                 cache.groups.insert((d.material, d.pass), group);
             }
-            let key = PipelineKey { hdr, ..pipeline_key(&scene.materials[d.material], topology) };
-            self.pipeline(key);
-            keys.push(key);
+            keys.push(PipelineKey { hdr, ..pipeline_key(&scene.materials[d.material], topology) });
         }
+        self.ensure_pipelines(&keys);
         keys
     }
 

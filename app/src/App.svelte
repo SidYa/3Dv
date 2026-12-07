@@ -5,9 +5,8 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { loadModelFile, areTexturesReady } from './lib/loaders';
+  import { loadModelFile, areTexturesReady, dropFailedTextures, setTextureFailureListener } from './lib/loaders';
   import {
-    BACKGROUND_COLOR,
     configureRenderer,
     addStudioLights,
     applyEnvironment,
@@ -16,6 +15,10 @@
     disposeObject,
     eachMaterial,
   } from './lib/scene';
+  import { prefs, QUALITY_PIXEL_RATIO, LIGHT_LEVEL_COUNT } from './lib/prefs.svelte';
+  import { theme, VIEWPORT } from './lib/theme.svelte';
+  import TitleBar from './components/TitleBar.svelte';
+  import SettingsDialog from './components/SettingsDialog.svelte';
   import LicensesDialog from './LicensesDialog.svelte';
   import enStrings from '../../lang/en.json';
   import ukStrings from '../../lang/uk.json';
@@ -24,13 +27,14 @@
 
   const NORMALIZED_SIZE = 4;
   const AUTO_ROTATE_SPEED = 2.9;
-  const MAX_PIXEL_RATIO = 2;
   const TEXTURE_SETTLE_MS = 10000;
   // How often the settle loop walks the materials; the frames in between
   // still render, only the readiness check is skipped.
   const TEXTURE_CHECK_MS = 200;
+  // A frame after a pause must not jump an animation or the auto-rotation.
+  const MAX_FRAME_DELTA = 0.1;
   const SUPPORTED = ['.glb', '.gltf', '.obj', '.fbx', '.stl', '.ply', '.dae', '.3ds'];
-  // L cycles off -> low -> medium -> high. Each step adds a top light and
+  // The extra light levels (Settings, or L): each step adds a top light and
   // lifts the environment, so the shadowed sides brighten too.
   const LIGHT_LEVELS = [
     { top: 0, env: 0.5, label: 'light_off' },
@@ -40,23 +44,30 @@
   ];
 
   // --- ui state ---------------------------------------------------------
-  let currentLang = $state('en');
-  let t = $derived(strings[currentLang] ?? enStrings);
+  let t = $derived(strings[prefs.lang] ?? enStrings);
   let showDrop = $state(true);
   let dragging = $state(false);
-  let showOptions = $state(false);
+  let showSettings = $state(false);
   let showInfo = $state(false);
   let showLicenses = $state(false);
+  let fullscreen = $state(false);
   let loading = $state(false);
   let progress = $state('');
   let toast = $state('');
   let toastVisible = $state(false);
-  let bgColor = $state('#1a1a1a');
-  let autoRotate = $state(false);
-  let wireframe = $state(false);
-  let showGrid = $state(true);
-  let singleWindow = $state(true);
-  let info = $state({ size: '-', triangles: '-', vertices: '-', objects: '-', animations: '-' });
+  let title = $state('3Dv');
+  let sceneReady = $state(false);
+  let hasModel = $state(false);
+  let info = $state({
+    format: '-',
+    file: '-',
+    size: '-',
+    triangles: '-',
+    vertices: '-',
+    objects: '-',
+    animations: '-',
+    load: '-',
+  });
 
   // --- three state (not reactive) ----------------------------------------
   let container: HTMLDivElement | null = null;
@@ -66,8 +77,8 @@
   let controls: OrbitControls;
   let timer: THREE.Timer;
   let gridHelper: THREE.GridHelper | null = null;
+  let gridY = 0;
   let topDownLight: THREE.DirectionalLight;
-  let lightLevel = 0;
   let mixer: THREE.AnimationMixer | null = null;
   let currentModel: THREE.Object3D | null = null;
   let isAnimating = false;
@@ -79,17 +90,60 @@
   let rafId = 0;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let unlistens: UnlistenFn[] = [];
-  let settings: Record<string, any> = {};
 
+  // --- rendering on demand --------------------------------------------------
+  // Frames are drawn only while something changes: camera motion (including
+  // damping), auto-rotation, an animation, textures still arriving. When
+  // nothing does, the loop stops and the viewer costs no CPU or GPU time;
+  // the next change starts it again.
   function requestRender() {
     needsRender = true;
+    wake();
+  }
+
+  function wake() {
+    if (!rafId && sceneReady) rafId = requestAnimationFrame(frame);
+  }
+
+  function frame() {
+    rafId = 0;
+    timer.update();
+    const delta = Math.min(timer.getDelta(), MAX_FRAME_DELTA);
+    let busy = false;
+
+    if (isAnimating && mixer) {
+      mixer.update(delta);
+      needsRender = true;
+      busy = true;
+    }
+    controls.autoRotate = prefs.autoRotate && !!currentModel;
+    // true while the camera still moves: damping after a drag, or auto-rotation.
+    if (controls.update(delta)) busy = true;
+
+    if (texturesSettleUntil) {
+      needsRender = true;
+      busy = true;
+      const now = Date.now();
+      if (!currentModel || now > texturesSettleUntil) {
+        texturesSettleUntil = 0;
+      } else if (now >= nextTextureCheck) {
+        nextTextureCheck = now + TEXTURE_CHECK_MS;
+        if (areTexturesReady(currentModel)) texturesSettleUntil = 0;
+      }
+    }
+
+    if (needsRender) {
+      needsRender = false;
+      renderer.render(scene, camera);
+    }
+    if (busy) wake();
   }
 
   function showToast(message: string) {
     toast = message;
     toastVisible = true;
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => (toastVisible = false), 4000);
+    toastTimer = setTimeout(() => (toastVisible = false), 2600);
   }
 
   function formatBytes(bytes: number) {
@@ -106,29 +160,42 @@
     }
   }
 
-  function persist(key: string, value: any) {
-    settings[key] = value;
-    invoke('set_settings', { patch: { [key]: value } }).catch(() => {});
+  function extensionOf(filePath: string) {
+    const dot = filePath.lastIndexOf('.');
+    return dot >= 0 ? filePath.slice(dot).toLowerCase() : '';
   }
 
   function isSupportedModel(filePath: string) {
-    const dot = filePath.lastIndexOf('.');
-    const ext = dot >= 0 ? filePath.slice(dot).toLowerCase() : '';
-    return SUPPORTED.includes(ext);
+    return SUPPORTED.includes(extensionOf(filePath));
+  }
+
+  function viewportBackground() {
+    return prefs.bgColor ?? VIEWPORT[theme.effective].background;
+  }
+
+  function pixelRatio() {
+    return Math.min(window.devicePixelRatio, QUALITY_PIXEL_RATIO[prefs.quality]);
   }
 
   // --- scene --------------------------------------------------------------
   function init(containerEl: HTMLDivElement) {
     scene = new THREE.Scene();
-    scene.background = new THREE.Color(BACKGROUND_COLOR);
+    scene.background = new THREE.Color(viewportBackground());
     timer = new THREE.Timer();
     timer.connect(document);
 
     camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.01, 1000);
     camera.position.set(0, 0, 5);
 
-    renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO));
+    renderer = new THREE.WebGLRenderer({
+      antialias: prefs.antialias,
+      powerPreference: 'high-performance',
+      // Nothing reads the canvas back, and the page is opaque behind it.
+      preserveDrawingBuffer: false,
+      alpha: false,
+      stencil: false,
+    });
+    renderer.setPixelRatio(pixelRatio());
     renderer.setSize(window.innerWidth, window.innerHeight);
     configureRenderer(renderer);
     containerEl.appendChild(renderer.domElement);
@@ -144,6 +211,7 @@
     controls.enableDamping = true;
     controls.autoRotateSpeed = AUTO_ROTATE_SPEED;
     controls.addEventListener('change', requestRender);
+    controls.addEventListener('start', wake);
   }
 
   // The room reflection only matters once a model is shown, and baking it
@@ -154,45 +222,59 @@
     if (environmentReady) return;
     environmentReady = true;
     applyEnvironment(scene, renderer);
-    scene.environmentIntensity = LIGHT_LEVELS[lightLevel].env;
+    applyLight();
+  }
+
+  function applyLight() {
+    const level = LIGHT_LEVELS[prefs.lightLevel] ?? LIGHT_LEVELS[0];
+    topDownLight.intensity = level.top;
+    topDownLight.visible = level.top > 0;
+    scene.environmentIntensity = level.env;
     requestRender();
   }
 
   function onWindowResize() {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO));
+    renderer.setPixelRatio(pixelRatio());
     renderer.setSize(window.innerWidth, window.innerHeight);
     requestRender();
   }
 
-  function animate() {
-    rafId = requestAnimationFrame(animate);
-    timer.update();
-    const delta = timer.getDelta();
-
-    if (isAnimating && mixer) {
-      mixer.update(delta);
-      needsRender = true;
-    }
-    controls.autoRotate = autoRotate && !!currentModel;
-    controls.update(delta);
-
-    if (texturesSettleUntil) {
-      needsRender = true;
-      const now = Date.now();
-      if (!currentModel || now > texturesSettleUntil) {
-        texturesSettleUntil = 0;
-      } else if (now >= nextTextureCheck) {
-        nextTextureCheck = now + TEXTURE_CHECK_MS;
-        if (areTexturesReady(currentModel)) texturesSettleUntil = 0;
-      }
-    }
-
-    if (!needsRender) return;
-    needsRender = false;
-    renderer.render(scene, camera);
-  }
+  // Settings apply live, in this window and (through settings-changed) in every other.
+  $effect(() => theme.apply());
+  $effect(() => {
+    document.documentElement.lang = prefs.lang === 'ua' ? 'uk' : 'en';
+  });
+  $effect(() => {
+    const bg = viewportBackground();
+    if (!sceneReady) return;
+    (scene.background as THREE.Color).set(bg);
+    requestRender();
+  });
+  $effect(() => {
+    void theme.effective;
+    void prefs.showGrid;
+    if (sceneReady) rebuildGrid();
+  });
+  $effect(() => {
+    const on = prefs.wireframe;
+    if (!sceneReady || !hasModel || !currentModel) return;
+    eachMaterial(currentModel, (m: any) => (m.wireframe = on));
+    requestRender();
+  });
+  $effect(() => {
+    void prefs.lightLevel;
+    if (sceneReady && environmentReady) applyLight();
+  });
+  $effect(() => {
+    void prefs.quality;
+    if (sceneReady) onWindowResize();
+  });
+  $effect(() => {
+    void prefs.autoRotate;
+    if (sceneReady) requestRender();
+  });
 
   // --- model info -----------------------------------------------------------
   function countGeometry(object: THREE.Object3D) {
@@ -214,7 +296,7 @@
   }
 
   function groupDigits(value: number | string) {
-    return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+    return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
   }
 
   function formatDimension(value: number) {
@@ -224,17 +306,29 @@
     return value.toPrecision(3);
   }
 
-  function updateInfoPanel(sourceSize: THREE.Vector3 | null, animationCount: number, object: THREE.Object3D) {
+  function updateInfoPanel(
+    filePath: string,
+    sourceSize: THREE.Vector3 | null,
+    animationCount: number,
+    object: THREE.Object3D,
+    loadMs: number,
+  ) {
     const counts = countGeometry(object);
     info = {
+      format: extensionOf(filePath).slice(1).toUpperCase(),
+      file: '-',
       size: sourceSize
-        ? `${formatDimension(sourceSize.x)} x ${formatDimension(sourceSize.y)} x ${formatDimension(sourceSize.z)}`
+        ? `${formatDimension(sourceSize.x)} × ${formatDimension(sourceSize.y)} × ${formatDimension(sourceSize.z)}`
         : '-',
       triangles: groupDigits(counts.triangles),
       vertices: groupDigits(counts.vertices),
       objects: groupDigits(counts.objects),
       animations: String(animationCount),
+      load: loadMs >= 1000 ? (loadMs / 1000).toFixed(2) + ' s' : Math.round(loadMs) + ' ms',
     };
+    invoke<number>('file_size', { path: filePath })
+      .then((bytes) => (info.file = formatBytes(bytes)))
+      .catch(() => {});
   }
 
   // --- model loading ----------------------------------------------------------
@@ -250,6 +344,7 @@
       disposeObject(currentModel);
       currentModel = null;
     }
+    hasModel = false;
     requestRender();
   }
 
@@ -265,26 +360,34 @@
     const maxDim = Math.max(sourceSize.x, sourceSize.y, sourceSize.z);
     if (!isFinite(maxDim) || maxDim <= 0) return null;
 
-    model.scale.setScalar(NORMALIZED_SIZE / maxDim);
+    // The box scales with the model: no second walk over every vertex.
+    const scale = NORMALIZED_SIZE / maxDim;
+    const center = box.getCenter(new THREE.Vector3()).multiplyScalar(scale);
+    model.scale.setScalar(scale);
+    model.position.copy(center).negate();
     model.updateWorldMatrix(true, true);
 
-    const scaled = new THREE.Box3().setFromObject(model);
-    model.position.sub(scaled.getCenter(new THREE.Vector3()));
-    model.updateWorldMatrix(true, true);
-
-    return { box: new THREE.Box3().setFromObject(model), sourceSize };
+    const scaled = new THREE.Box3(
+      box.min.clone().multiplyScalar(scale).sub(center),
+      box.max.clone().multiplyScalar(scale).sub(center),
+    );
+    return { box: scaled, sourceSize };
   }
 
-  function rebuildGrid(modelBox: THREE.Box3 | null) {
+  function rebuildGrid() {
     if (gridHelper) {
       scene.remove(gridHelper);
       gridHelper.geometry.dispose();
       (gridHelper.material as THREE.Material).dispose();
+      gridHelper = null;
     }
-    gridHelper = new THREE.GridHelper(NORMALIZED_SIZE * 2.5, 20, 0x444444, 0x222222);
-    gridHelper.visible = showGrid;
-    gridHelper.position.y = modelBox ? modelBox.min.y : 0;
-    scene.add(gridHelper);
+    if (hasModel && prefs.showGrid) {
+      const colors = VIEWPORT[theme.effective];
+      gridHelper = new THREE.GridHelper(NORMALIZED_SIZE * 2.5, 20, colors.gridMajor, colors.gridMinor);
+      gridHelper.position.y = gridY;
+      scene.add(gridHelper);
+    }
+    requestRender();
   }
 
   function fitView() {
@@ -299,6 +402,7 @@
       return;
     }
     const token = ++loadToken;
+    const started = performance.now();
 
     clearModel();
     showDrop = false;
@@ -335,9 +439,12 @@
         loaded.animations.forEach((clip: THREE.AnimationClip) => mixer!.clipAction(clip).play());
       }
 
+      // Textures that failed while the file was read; later failures arrive
+      // through the listener set in onMount.
+      dropFailedTextures(currentModel!);
       const anisotropy = renderer.capabilities.getMaxAnisotropy();
       eachMaterial(currentModel!, (material: any) => {
-        material.wireframe = wireframe;
+        material.wireframe = prefs.wireframe;
         if (material.map) material.map.anisotropy = anisotropy;
       });
 
@@ -351,10 +458,11 @@
         return;
       }
 
-      rebuildGrid(normalized.box);
+      hasModel = true;
+      gridY = normalized.box.min.y;
+      rebuildGrid();
       tunePointSize(currentModel!, normalized.box.getBoundingSphere(new THREE.Sphere()).radius);
       fitView();
-      updateInfoPanel(normalized.sourceSize, loaded.animations.length, currentModel!);
 
       // Compile the model's shaders in parallel (KHR_parallel_shader_compile)
       // instead of stalling the first frame on them one by one.
@@ -363,6 +471,7 @@
       } catch (_) {}
       if (token !== loadToken) return;
 
+      updateInfoPanel(filePath, normalized.sourceSize, loaded.animations.length, currentModel!, performance.now() - started);
       loading = false;
       setWindowTitle(filePath);
       texturesSettleUntil = Date.now() + TEXTURE_SETTLE_MS;
@@ -381,11 +490,12 @@
 
   function setWindowTitle(filePath: string) {
     const name = filePath.split(/[\\/]/).pop();
-    const title = name ? `${name} - 3Dv` : '3Dv';
-    document.title = title;
-    // Tauri does not mirror document.title into the native title bar.
+    title = name || '3Dv';
+    const full = name ? `${name} - 3Dv` : '3Dv';
+    document.title = full;
+    // The taskbar and Alt+Tab still show the native title.
     try {
-      getCurrentWindow().setTitle(title).catch(() => {});
+      getCurrentWindow().setTitle(full).catch(() => {});
     } catch (_) {}
   }
 
@@ -408,13 +518,18 @@
   }
 
   function cycleLight() {
-    lightLevel = (lightLevel + 1) % LIGHT_LEVELS.length;
-    const level = LIGHT_LEVELS[lightLevel];
-    topDownLight.intensity = level.top;
-    topDownLight.visible = level.top > 0;
-    scene.environmentIntensity = level.env;
-    showToast(t[level.label]);
-    requestRender();
+    const next = (prefs.lightLevel + 1) % LIGHT_LEVEL_COUNT;
+    prefs.set('lightLevel', next);
+    showToast(t[LIGHT_LEVELS[next].label]);
+  }
+
+  async function toggleFullscreen() {
+    try {
+      const win = getCurrentWindow();
+      const next = !(await win.isFullscreen());
+      await win.setFullscreen(next);
+      fullscreen = next;
+    } catch (_) {}
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -428,21 +543,47 @@
       if (event.code === 'Escape') showLicenses = false;
       return;
     }
+    // The settings dialog handles its own keys (Escape, Enter).
+    if (showSettings) return;
     const tag = (event.target as HTMLElement)?.tagName;
-    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') {
-      if (event.code === 'Escape') showOptions = false;
-      return;
-    }
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
 
-    if (event.code === 'KeyO') showOptions = !showOptions;
-    if (event.code === 'KeyI') showInfo = !showInfo;
-    if (event.code === 'KeyL') cycleLight();
-    if (event.code === 'KeyR') controls.reset();
-    if (event.code === 'Escape') showOptions = false;
-    if (event.code === 'Space') {
-      event.preventDefault();
-      isAnimating = !isAnimating;
+    switch (event.code) {
+      case 'KeyO':
+        showSettings = true;
+        break;
+      case 'KeyI':
+        showInfo = !showInfo;
+        break;
+      case 'KeyL':
+        cycleLight();
+        break;
+      case 'KeyR':
+        controls.reset();
+        break;
+      case 'KeyW':
+        prefs.set('wireframe', !prefs.wireframe);
+        showToast(prefs.wireframe ? t.wireframe_on : t.wireframe_off);
+        break;
+      case 'KeyG':
+        prefs.set('showGrid', !prefs.showGrid);
+        showToast(prefs.showGrid ? t.grid_on : t.grid_off);
+        break;
+      case 'F11':
+        event.preventDefault();
+        toggleFullscreen();
+        break;
+      case 'Escape':
+        if (fullscreen) toggleFullscreen();
+        break;
+      case 'Space':
+        event.preventDefault();
+        if (!mixer) break;
+        isAnimating = !isAnimating;
+        showToast(isAnimating ? t.animation_play : t.animation_pause);
+        requestRender();
+        break;
     }
   }
 
@@ -499,8 +640,6 @@
   }
 
   onMount(async () => {
-    init(container!);
-
     let win: ReturnType<typeof getCurrentWindow> | null = null;
     try {
       win = getCurrentWindow();
@@ -511,8 +650,8 @@
 
     // Independent IPC round trips: run them together rather than one after
     // another, a model opened with the app waits for all of them.
-    const [loadedSettings, initial] = await Promise.all([
-      invoke<Record<string, any> | null>('get_settings').catch(() => null),
+    const [, initial] = await Promise.all([
+      prefs.load(),
       invoke<string | null>('get_initial_file').catch(() => null),
       listen<string>('open-file', (e) => openFile(e.payload))
         .then((u) => unlistens.push(u))
@@ -535,19 +674,22 @@
         })
         .then((u) => unlistens.push(u))
         .catch(() => {}),
+      win
+        ?.isFullscreen()
+        .then((f) => (fullscreen = f))
+        .catch(() => {}),
     ]);
 
-    settings = loadedSettings ?? {};
+    setTextureFailureListener(() => {
+      if (currentModel && dropFailedTextures(currentModel)) requestRender();
+    });
+
+    // The renderer is created after the settings: antialiasing and the
+    // resolution are fixed at creation.
+    init(container!);
+    sceneReady = true;
     if (initial) queuedFile = initial;
-    currentLang = settings.lang || 'en';
-    singleWindow = settings.singleWindow !== false;
-    if (settings.bgColor) {
-      bgColor = settings.bgColor;
-      (scene.background as THREE.Color).set(settings.bgColor);
-    }
-    autoRotate = settings.autoRotate === true;
-    wireframe = settings.wireframe === true;
-    showGrid = settings.showGrid !== false;
+    showInfo = prefs.showInfo;
 
     window.addEventListener('resize', onWindowResize);
     window.addEventListener('dragover', onDragOver as EventListener);
@@ -555,7 +697,7 @@
     window.addEventListener('drop', onDrop as EventListener);
     document.addEventListener('keydown', onKeyDown);
 
-    animate();
+    requestRender();
     ready = true;
     if (queuedFile) {
       const f = queuedFile;
@@ -566,6 +708,7 @@
   });
 
   onDestroy(() => {
+    setTextureFailureListener(null);
     cancelAnimationFrame(rafId);
     unlistens.forEach((u) => u());
     window.removeEventListener('resize', onWindowResize);
@@ -577,118 +720,231 @@
   });
 </script>
 
-<div id="drop-zone" class:hidden={!showDrop} class:drag-over={dragging} onclick={openFileDialog} role="button" tabindex="0" onkeydown={(e) => e.key === 'Enter' && openFileDialog()}>
-  <div id="drop-message">
+{#if !fullscreen}
+  <TitleBar
+    {t}
+    {title}
+    infoOn={showInfo}
+    onopen={openFileDialog}
+    oninfo={() => (showInfo = !showInfo)}
+    onsettings={() => (showSettings = true)}
+  />
+{/if}
+
+<div
+  id="drop-zone"
+  class:hidden={!showDrop}
+  class:drag-over={dragging}
+  class:empty={!hasModel}
+  onclick={openFileDialog}
+  role="button"
+  tabindex="0"
+  onkeydown={(e) => e.key === 'Enter' && openFileDialog()}
+>
+  <div class="drop-card">
+    <svg class="drop-icon" viewBox="0 0 48 48" aria-hidden="true">
+      <path d="M24 5l16 9v20l-16 9-16-9V14z" />
+      <path d="M8 14l16 9 16-9M24 23v20" />
+    </svg>
     <h1>3Dv</h1>
     <p>{t.drag_message}</p>
-    <p>{t.click_message}</p>
+    <p class="dim">{t.click_message}</p>
+    <p class="formats">GLB · GLTF · OBJ · FBX · STL · PLY · DAE · 3DS</p>
   </div>
 </div>
 <div id="canvas-container" bind:this={container}></div>
 
-<div id="options-overlay" class:hidden={!showOptions} onclick={(e) => e.target === e.currentTarget && (showOptions = false)} role="presentation">
-  <div class="options-content">
-    <h2>{t.options_title}</h2>
-
-    <div class="option-item">
-      <label for="lang-select">{t.language}</label>
-      <select
-        id="lang-select"
-        bind:value={currentLang}
-        onchange={() => persist('lang', currentLang)}
-      >
-        <option value="en">English</option>
-        <option value="ua">Українська</option>
-      </select>
-    </div>
-
-    <div class="option-item">
-      <label for="bg-color">{t.bg_color}</label>
-      <input
-        type="color"
-        id="bg-color"
-        bind:value={bgColor}
-        oninput={() => {
-          (scene.background as THREE.Color).set(bgColor);
-          requestRender();
-        }}
-        onchange={() => persist('bgColor', bgColor)}
-      />
-    </div>
-
-    <div class="option-item">
-      <label for="auto-rotate">{t.auto_rotate}</label>
-      <input type="checkbox" id="auto-rotate" bind:checked={autoRotate} onchange={() => persist('autoRotate', autoRotate)} />
-    </div>
-
-    <div class="option-item">
-      <label for="wireframe">{t.wireframe}</label>
-      <input
-        type="checkbox"
-        id="wireframe"
-        bind:checked={wireframe}
-        onchange={() => {
-          persist('wireframe', wireframe);
-          if (currentModel) {
-            eachMaterial(currentModel, (m: any) => (m.wireframe = wireframe));
-            requestRender();
-          }
-        }}
-      />
-    </div>
-
-    <div class="option-item">
-      <label for="show-grid">{t.show_grid}</label>
-      <input
-        type="checkbox"
-        id="show-grid"
-        bind:checked={showGrid}
-        onchange={() => {
-          if (gridHelper) gridHelper.visible = showGrid;
-          requestRender();
-          persist('showGrid', showGrid);
-        }}
-      />
-    </div>
-
-    <div class="option-item">
-      <label for="single-window">{t.single_window}</label>
-      <input type="checkbox" id="single-window" bind:checked={singleWindow} onchange={() => persist('singleWindow', singleWindow)} />
-    </div>
-
-    <div class="option-item">
-      <button id="reset-view" onclick={() => controls.reset()}>{t.reset_view}</button>
-    </div>
-
-    <div class="option-item">
-      <button id="set-default" onclick={setAsDefault}>{t.set_default}</button>
-    </div>
-
-    <div class="option-item">
-      <button id="licenses" onclick={() => (showLicenses = true)}>{t.licenses}</button>
-    </div>
-
-    <p class="hint">{t.hotkeys_hint}</p>
-  </div>
-</div>
-
 <div id="loading-overlay" class:hidden={!loading}>
-  <div class="loading-content">
-    <p>{t.loading}</p>
-    <p id="loading-progress">{progress}</p>
+  <div class="loading-card">
+    <div class="spinner"></div>
+    <div>
+      <p>{t.loading}</p>
+      <p id="loading-progress">{progress}</p>
+    </div>
   </div>
 </div>
 
-<div id="info-panel" class:hidden={!showInfo}>
+<div id="info-panel" class:hidden={!showInfo || !hasModel}>
+  <div class="info-row"><span>{t.info_format}</span><b>{info.format}</b></div>
+  <div class="info-row"><span>{t.info_file}</span><b>{info.file}</b></div>
   <div class="info-row"><span>{t.info_size}</span><b>{info.size}</b></div>
   <div class="info-row"><span>{t.info_triangles}</span><b>{info.triangles}</b></div>
   <div class="info-row"><span>{t.info_vertices}</span><b>{info.vertices}</b></div>
   <div class="info-row"><span>{t.info_objects}</span><b>{info.objects}</b></div>
   <div class="info-row"><span>{t.info_animations}</span><b>{info.animations}</b></div>
+  <div class="info-row"><span>{t.info_load}</span><b>{info.load}</b></div>
 </div>
+
+{#if showSettings}
+  <SettingsDialog
+    {t}
+    onclose={() => (showSettings = false)}
+    onlicenses={() => (showLicenses = true)}
+    onsetdefault={setAsDefault}
+  />
+{/if}
 
 {#if showLicenses}
   <LicensesDialog {t} onclose={() => (showLicenses = false)} />
 {/if}
 
 <div id="toast" class:hidden={!toastVisible}>{toast}</div>
+
+<style>
+  #canvas-container {
+    width: 100%;
+    height: 100%;
+  }
+
+  #drop-zone {
+    position: absolute;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    background: var(--drop-veil);
+    transition: background 0.2s;
+  }
+  #drop-zone.empty {
+    background: var(--bg-app);
+  }
+  .drop-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 36px 56px;
+    border: 2px dashed transparent;
+    border-radius: 18px;
+    text-align: center;
+    pointer-events: none;
+    transition:
+      border-color 0.15s,
+      background 0.15s;
+  }
+  #drop-zone:hover .drop-card {
+    border-color: var(--border-soft);
+  }
+  #drop-zone.drag-over .drop-card {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .drop-icon {
+    width: 56px;
+    height: 56px;
+    margin-bottom: 6px;
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2;
+    stroke-linejoin: round;
+  }
+  h1 {
+    margin: 0 0 6px;
+    font-size: 30px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+  }
+  .drop-card p {
+    margin: 0;
+    font-size: 14px;
+  }
+  .dim {
+    color: var(--fg-dim);
+  }
+  .formats {
+    margin-top: 14px !important;
+    color: var(--fg-faint);
+    font-size: 11px !important;
+    letter-spacing: 0.6px;
+  }
+
+  #loading-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 15;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    pointer-events: none;
+  }
+  .loading-card {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 18px;
+    border-radius: 12px;
+    background: var(--bg-glass);
+    backdrop-filter: blur(14px);
+    border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
+    box-shadow: var(--shadow);
+  }
+  .loading-card p {
+    margin: 0;
+  }
+  .spinner {
+    width: 22px;
+    height: 22px;
+    border: 2.5px solid var(--border-soft);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  #loading-progress {
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--fg-dim);
+    min-height: 15px;
+  }
+
+  #toast {
+    position: absolute;
+    left: 50%;
+    bottom: 28px;
+    transform: translateX(-50%);
+    max-width: 70%;
+    padding: 9px 16px;
+    border-radius: 10px;
+    background: var(--bg-glass);
+    backdrop-filter: blur(14px);
+    border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
+    box-shadow: var(--shadow);
+    font-size: 13px;
+    text-align: center;
+    z-index: 60;
+    pointer-events: none;
+  }
+
+  #info-panel {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    padding: 9px 13px;
+    border-radius: 10px;
+    background: var(--bg-glass);
+    backdrop-filter: blur(14px);
+    border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
+    font-size: 12px;
+    line-height: 1.6;
+    z-index: 12;
+    pointer-events: none;
+    min-width: 190px;
+  }
+  .info-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .info-row span {
+    color: var(--fg-dim);
+  }
+  .info-row b {
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+</style>
