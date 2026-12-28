@@ -70,6 +70,8 @@ pub fn prepare(path: &Path, size: u32) -> Result<Prepared, ThumbnailError> {
 /// Renders a prepared model at `size`×`size` pixels.
 pub fn render(renderer: &mut Renderer, prepared: &Prepared, size: u32) -> Result<Thumbnail, ThumbnailError> {
     let started = Instant::now();
+    // The renderer draws at the nearest size it supports.
+    let size = renderer.clamp_size(size);
     let rgba = renderer.render(&prepared.scene, &prepared.framing, size).map_err(ThumbnailError::Render)?;
     Ok(Thumbnail { size, rgba, load_time: prepared.load_time, render_time: started.elapsed() })
 }

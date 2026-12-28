@@ -141,6 +141,29 @@ fn encode(scene: &Scene, files: &Textures) -> Vec<u8> {
 }
 
 fn material(m: &Material, scene: &Scene, files: &Textures) -> Value {
+    // JSON has no NaN or infinity (serde_json writes null): a number the
+    // file got wrong goes over as the material's default.
+    let d = if m.shading == Shading::Phong { Material::phong() } else { Material::standard() };
+    let fin = |x: f32, d: f32| if x.is_finite() { x } else { d };
+    let fin3 = |v: glam::Vec3, d: glam::Vec3| if v.is_finite() { v } else { d };
+    let m = &Material {
+        color: fin3(m.color, d.color),
+        opacity: fin(m.opacity, d.opacity),
+        alpha_mode: match m.alpha_mode {
+            AlphaMode::Mask(c) if !c.is_finite() => AlphaMode::Mask(0.0),
+            other => other,
+        },
+        emissive: fin3(m.emissive, d.emissive),
+        specular: fin3(m.specular, d.specular),
+        shininess: fin(m.shininess, d.shininess),
+        roughness: fin(m.roughness, d.roughness),
+        metalness: fin(m.metalness, d.metalness),
+        bump_scale: fin(m.bump_scale, d.bump_scale),
+        normal_scale: if m.normal_scale.is_finite() { m.normal_scale } else { d.normal_scale },
+        ao_intensity: fin(m.ao_intensity, d.ao_intensity),
+        point_size: fin(m.point_size, d.point_size),
+        ..m.clone()
+    };
     let mut v = json!({
         "type": match m.shading {
             Shading::Standard => "standard",
@@ -208,7 +231,8 @@ fn texture(t: &TextureRef, scene: &Scene, files: &Textures) -> Option<Value> {
         "channel": t.uv_set,
         "wrapS": wrap(t.wrap_u),
         "wrapT": wrap(t.wrap_v),
-        "matrix": three_matrix(t.transform.0).map(n),
+        // A transform with a non-finite entry goes over as the identity.
+        "matrix": three_matrix(if t.transform.0.iter().all(|x| x.is_finite()) { t.transform.0 } else { crate::scene::UvTransform::IDENTITY.0 }).map(n),
     }))
 }
 

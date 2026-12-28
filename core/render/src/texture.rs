@@ -176,12 +176,78 @@ impl Textures {
         }
         let normalized = reference.replace('\\', "/");
         let decoded = percent_decode(&normalized);
-        let found = [normalized.as_str(), decoded.as_str()]
+        let spellings = [normalized.as_str(), decoded.as_str()];
+        let found = spellings
             .into_iter()
+            .filter(|r| !r.starts_with("//") || self.on_base_share(r))
             .map(|r| self.base.join(r.trim_start_matches("./")))
+            .find(|c| self.same_share(c) && c.is_file());
+        if found.is_some() {
+            return found;
+        }
+        // An absolute path that is refused or is not there (FBX files keep
+        // the paths of the machine they were exported on): the file of that
+        // name next to the model.
+        let found = spellings
+            .into_iter()
+            .filter(|r| is_absolute_reference(r))
+            .filter_map(|r| r.rsplit('/').next().filter(|name| !name.is_empty() && *name != "." && *name != ".." && !name.contains(':')))
+            .map(|name| self.base.join(name))
             .find(|c| c.is_file());
         found
     }
+
+    /// The same question for a reference spelled `//server/share/...`,
+    /// answered on the text, whatever the platform makes of such a path.
+    fn on_base_share(&self, reference: &str) -> bool {
+        use std::path::Prefix;
+        let mut parts = reference.trim_start_matches('/').split('/');
+        let (Some(server), Some(share)) = (parts.next(), parts.next()) else { return false };
+        match path_prefix(&self.base) {
+            Some(Prefix::UNC(s, h)) | Some(Prefix::VerbatimUNC(s, h)) => s.eq_ignore_ascii_case(server) && h.eq_ignore_ascii_case(share),
+            _ => false,
+        }
+    }
+
+    /// May a model in `base` make this path be opened? A path on a network
+    /// share or in a device namespace (`\\server\share`, `\\.\`, `\\?\`)
+    /// only when the model's own directory is on that same share or device:
+    /// merely looking at such a path makes Windows connect and authenticate
+    /// to whatever server the model names. Local drives are not restricted.
+    fn same_share(&self, path: &Path) -> bool {
+        use std::path::Prefix;
+        fn share(p: Prefix<'_>) -> Option<(std::ffi::OsString, std::ffi::OsString)> {
+            match p {
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some((server.to_ascii_lowercase(), share.to_ascii_lowercase())),
+                _ => None,
+            }
+        }
+        match path_prefix(path) {
+            None | Some(Prefix::Disk(_)) | Some(Prefix::VerbatimDisk(_)) => true,
+            Some(p) => match path_prefix(&self.base) {
+                Some(b) => match (share(p), share(b)) {
+                    (Some(p), Some(b)) => p == b,
+                    (None, None) => p == b,
+                    _ => false,
+                },
+                None => false,
+            },
+        }
+    }
+}
+
+fn path_prefix(path: &Path) -> Option<std::path::Prefix<'_>> {
+    match path.components().next() {
+        Some(std::path::Component::Prefix(p)) => Some(p.kind()),
+        _ => None,
+    }
+}
+
+/// `/...`, `//server/...` or `C:...` (backslashes already turned into
+/// slashes).
+fn is_absolute_reference(reference: &str) -> bool {
+    let b = reference.as_bytes();
+    reference.starts_with('/') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
 /// Decodes an image if a browser would: PNG, JPEG, GIF, BMP and WebP by
@@ -201,13 +267,37 @@ fn decode_like_browser(bytes: &[u8], path: &Path, tga: bool, ktx2: bool, max_siz
     }
     let is_tga = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tga"));
     if tga && is_tga {
-        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Tga).ok()?;
+        let img = load_image(bytes, Some(image::ImageFormat::Tga))?;
         return Some(scaled(img, max_size));
     }
     None
 }
 
 const KTX2_MAGIC: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// The largest image decoded at its full size before scaling: 8192 x 8192,
+/// 256 MB as RGBA8.
+const MAX_DECODED_PIXELS: u64 = 8192 * 8192;
+/// The longest side of an image handed to the `image` decoders (what a GPU
+/// takes as a texture), and the memory one decode may allocate.
+const MAX_IMAGE_SIDE: u32 = 16384;
+const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
+
+/// `image::load_from_memory` with explicit limits; `format` None guesses it
+/// from the signature.
+fn load_image(bytes: &[u8], format: Option<image::ImageFormat>) -> Option<image::DynamicImage> {
+    let mut reader = match format {
+        Some(format) => image::ImageReader::with_format(std::io::Cursor::new(bytes), format),
+        None => image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?,
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    (img.width() > 0 && img.height() > 0).then_some(img)
+}
 
 /// KTX2 with Basis Universal (ETC1S or UASTC) content, transcoded to RGBA8
 /// from the first mip level that fits `max_size`, so a 4K texture costs a
@@ -224,12 +314,19 @@ fn decode_ktx2(bytes: &[u8], max_size: u32) -> Option<Image> {
         level += 1;
     }
     let info = transcoder.image_level_info(level).ok()?;
-    let rgba = transcoder.transcode(level, basisu::TargetFormat::Rgba32, basisu::DecodeFlags::NONE).ok()?;
     let (w, h) = (info.width, info.height);
-    if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
+    // The smallest level may still be far larger than `max_size` (a file
+    // with a single level): beyond the budget it is not transcoded at all.
+    let pixels = (w as u64).checked_mul(h as u64)?;
+    if w == 0 || h == 0 || pixels > MAX_DECODED_PIXELS {
         return None;
     }
-    let buffer = image::RgbaImage::from_raw(w, h, rgba[..(w * h * 4) as usize].to_vec())?;
+    let len = usize::try_from(pixels.checked_mul(4)?).ok()?;
+    let rgba = transcoder.transcode(level, basisu::TargetFormat::Rgba32, basisu::DecodeFlags::NONE).ok()?;
+    if rgba.len() < len {
+        return None;
+    }
+    let buffer = image::RgbaImage::from_raw(w, h, rgba[..len].to_vec())?;
     Some(scaled(image::DynamicImage::ImageRgba8(buffer), max_size))
 }
 
@@ -249,8 +346,12 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            // On bytes: the two characters after a '%' need not be ASCII,
+            // and a string cannot be sliced inside a character. Anything
+            // but two hex digits leaves the '%' as it is.
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((high * 16 + low) as u8);
                 i += 3;
                 continue;
             }
@@ -270,7 +371,7 @@ pub fn decode(bytes: &[u8], max_size: u32) -> Option<Image> {
             return Some(img);
         }
     }
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = load_image(bytes, None)?;
     let img = if img.width() > max_size || img.height() > max_size {
         img.resize(max_size, max_size, image::imageops::FilterType::Triangle)
     } else {
@@ -346,6 +447,9 @@ fn decode_jpeg(bytes: &[u8], max_size: u32) -> Option<Image> {
 /// build it: 2x2 box filtering, in linear light for sRGB images.
 pub fn mip_chain(image: &Image, srgb: bool) -> Vec<(u32, u32, Vec<u8>)> {
     let mut levels = vec![(image.width, image.height, image.rgba.clone())];
+    if image.width == 0 || image.height == 0 {
+        return levels;
+    }
     let to_lin: Vec<f32> = (0..256).map(|i| crate::scene::srgb_to_linear(i as f32 / 255.0)).collect();
     loop {
         let (w, h, ref data) = *levels.last().unwrap();

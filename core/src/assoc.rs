@@ -88,12 +88,14 @@ fn set_default_windows(app: &AppHandle) -> bool {
     if std::fs::write(&reg_file, &bytes).is_err() {
         return false;
     }
-    let ok = run_hidden("reg", &["import", &reg_file.to_string_lossy()]);
-    let _ = std::fs::remove_file(&reg_file);
-
+    // The DLL first: registering it starts by clearing every earlier
+    // registration, the handler keys under the 3Dv ProgIDs included, which
+    // the import below then writes.
     if has_dll {
         run_hidden("regsvr32", &["/s", &dll.to_string_lossy()]);
     }
+    let ok = run_hidden("reg", &["import", &reg_file.to_string_lossy()]);
+    let _ = std::fs::remove_file(&reg_file);
     ok
 }
 

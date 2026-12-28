@@ -32,7 +32,7 @@ function addText(text) {
 const LICENSE_FILE = /^(licen[cs]e|copying|notice|unlicense)([-._].*)?$/i;
 function licenseTexts(dir) {
   if (!dir || !existsSync(dir)) return [];
-  return readdirSync(dir)
+  const ids = readdirSync(dir)
     .filter((f) => LICENSE_FILE.test(f))
     .sort()
     .map((f) => {
@@ -43,18 +43,25 @@ function licenseTexts(dir) {
       }
     })
     .filter(Boolean);
+  // Two files with the same text (LICENSE and LICENSE.txt) are one entry.
+  return [...new Set(ids)];
 }
 
 const packages = [];
+
+function hostTriple() {
+  const arm = process.arch === 'arm64';
+  if (process.platform === 'win32') return arm ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
+  if (process.platform === 'darwin') return arm ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin';
+  return arm ? 'aarch64-unknown-linux-gnu' : 'x86_64-unknown-linux-gnu';
+}
 
 // --- Rust ---------------------------------------------------------------
 function rustCrates() {
   const home =
     process.env.CARGO_HOME ?? join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.cargo');
   const cargo = existsSync(join(home, 'bin', 'cargo.exe')) ? join(home, 'bin', 'cargo.exe') : 'cargo';
-  const triple =
-    process.env.CARGO_BUILD_TARGET ??
-    (process.platform === 'win32' ? 'x86_64-pc-windows-msvc' : 'x86_64-unknown-linux-gnu');
+  const triple = process.env.CARGO_BUILD_TARGET ?? hostTriple();
   const raw = execFileSync(
     cargo,
     ['metadata', '--format-version', '1', '--filter-platform', triple],
@@ -188,9 +195,10 @@ for (const p of all) {
   const ids = String(p.license)
     .split(/\s+(?:OR|AND|WITH)\s+|[()/]/)
     .map((x) => x.trim())
-    .filter(Boolean);
+    // Only what can be an SPDX identifier ('unknown', 'see licence file' are not).
+    .filter((x) => /^[A-Za-z0-9.+-]+$/.test(x) && x !== 'unknown');
   const links = ids.map((id) => `${id}: https://spdx.org/licenses/${id}.html`).join('\n');
-  p.texts = [addText(`Licensed under ${p.license}.\n\n${links}`)];
+  p.texts = [addText(`Licensed under ${p.license}.${links ? '\n\n' + links : ''}`)];
 }
 mkdirSync(dirname(out), { recursive: true });
 writeFileSync(out, JSON.stringify({ generated: new Date().toISOString(), packages: all, texts }));

@@ -593,9 +593,37 @@ impl Scene {
     pub fn finish(&mut self) -> Option<Framing> {
         let material_count = self.materials.len();
         for mesh in self.meshes.iter_mut() {
+            // A group reaching past the geometry is cut to what is there
+            // (points are drawn per vertex, whatever indices they carry).
+            let elements = match (&mesh.indices, mesh.topology) {
+                (Some(i), Topology::Triangles | Topology::Lines) => i.len(),
+                _ => mesh.positions.len(),
+            }
+            .min(u32::MAX as usize) as u32;
+            for g in mesh.groups.iter_mut() {
+                g.count = g.count.min(elements.saturating_sub(g.start));
+            }
             mesh.groups.retain(|g| g.material < material_count && g.count > 0);
             if mesh.topology == Topology::Triangles && needs_normals(mesh) {
                 compute_vertex_normals(mesh);
+            }
+            // Every attribute has one entry per position: a shorter one is
+            // padded with the value a missing attribute reads as.
+            let n = mesh.positions.len();
+            if let Some(v) = mesh.normals.as_mut() {
+                v.resize(n, [0.0, 0.0, 1.0]);
+            }
+            if let Some(v) = mesh.uv0.as_mut() {
+                v.resize(n, [0.0; 2]);
+            }
+            if let Some(v) = mesh.uv1.as_mut() {
+                v.resize(n, [0.0; 2]);
+            }
+            if let Some(v) = mesh.colors.as_mut() {
+                v.resize(n, [1.0; 4]);
+            }
+            if let Some(v) = mesh.tangents.as_mut() {
+                v.resize(n, [0.0; 4]);
             }
         }
         self.meshes.retain(|m| !m.groups.is_empty() && !m.positions.is_empty());

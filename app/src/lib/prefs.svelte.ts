@@ -73,9 +73,22 @@ class Prefs {
     return theme.mode;
   }
 
-  private assign(patch: Record<string, unknown>) {
+  /** Writes of this window whose settings-changed echo has not come back yet, per key. */
+  private pending = new Map<string, number>();
+
+  /** Takes one pending write of the key off; false when there was none. */
+  private settle(key: string) {
+    const n = this.pending.get(key) ?? 0;
+    if (n > 1) this.pending.set(key, n - 1);
+    else this.pending.delete(key);
+    return n > 0;
+  }
+
+  /** echo: a broadcast, possibly this window's own and older than what it shows now. */
+  private assign(patch: Record<string, unknown>, echo = false) {
     for (const [k, raw] of Object.entries(patch)) {
       if (!(k in DEFAULT_KEYS)) continue;
+      if (echo && this.settle(k)) continue;
       const key = k as keyof Values;
       const v = parse(key, raw);
       if (v === undefined) continue;
@@ -93,13 +106,15 @@ class Prefs {
       if (stored.bgColor === '#1a1a1a' && stored.theme === undefined) delete stored.bgColor;
       this.assign(stored);
     }
-    listen<Record<string, unknown>>('settings-changed', (e) => this.assign(e.payload ?? {})).catch(() => {});
+    listen<Record<string, unknown>>('settings-changed', (e) => this.assign(e.payload ?? {}, true)).catch(() => {});
   }
 
   set<K extends keyof Values>(key: K, value: Values[K]) {
     if (key === 'theme') theme.set(value as ThemeMode);
     else (this as any)[key] = value;
-    invoke('set_settings', { patch: { [key]: value } }).catch(() => {});
+    this.pending.set(key, (this.pending.get(key) ?? 0) + 1);
+    // Not sent: no echo will come for it.
+    invoke('set_settings', { patch: { [key]: value } }).catch(() => this.settle(key));
   }
 }
 

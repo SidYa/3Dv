@@ -77,6 +77,13 @@ impl<'a> Chunk<'a> {
         self.position >= self.end
     }
 
+    /// Bytes of the chunk's body not read yet. Array counts come from the
+    /// file and are held to this, so a short chunk cannot ask for more
+    /// elements than it has bytes for.
+    fn remaining(&self) -> usize {
+        self.end.saturating_sub(self.position)
+    }
+
     fn read_chunk(&mut self) -> Option<Chunk<'a>> {
         if self.end_of_chunk() {
             return None;
@@ -182,10 +189,13 @@ pub fn load(path: &Path, textures: &mut Textures) -> Result<Scene, LoadError> {
             default_used = true;
             mesh = mesh.with_material(default_material);
         } else {
+            // The groups' face counts come from the file: a group never runs
+            // past the indices the mesh has.
+            let index_count = mesh.indices.as_ref().map_or(0, |i| i.len()) as u32;
             let mut start = 0u32;
             let mut groups = Vec::new();
             for (name, faces) in &raw.groups {
-                let count = (*faces * 3) as u32;
+                let count = ((*faces * 3) as u32).min(index_count - start);
                 // A group whose material is unknown gets no material: three
                 // draws nothing for it.
                 if let Some(&m) = materials.get(name) {
@@ -307,12 +317,12 @@ impl<'s> Loader<'s> {
         while let Some(mut next) = chunk.read_chunk() {
             match next.id {
                 POINT_ARRAY => {
-                    let points = next.word() as usize;
+                    let points = (next.word() as usize).min(next.remaining() / 12);
                     mesh.positions = (0..points).map(|_| [next.float(), next.float(), next.float()]).collect();
                 }
                 FACE_ARRAY => self.read_face_array(next, &mut mesh),
                 TEX_VERTS => {
-                    let texels = next.word() as usize;
+                    let texels = (next.word() as usize).min(next.remaining() / 8);
                     mesh.uvs = Some((0..texels).map(|_| flip_v([next.float(), next.float()])).collect());
                 }
                 MESH_MATRIX => {
@@ -330,7 +340,7 @@ impl<'s> Loader<'s> {
     }
 
     fn read_face_array(&mut self, mut chunk: Chunk, mesh: &mut RawMesh) {
-        let faces = chunk.word() as usize;
+        let faces = (chunk.word() as usize).min(chunk.remaining() / 8);
         for _ in 0..faces {
             let (a, b, c) = (chunk.word(), chunk.word(), chunk.word());
             mesh.indices.extend([a as u32, b as u32, c as u32]);

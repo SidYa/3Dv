@@ -37,6 +37,11 @@ const WORKERS: usize = 8;
 /// and shader compiles (most of a second), so the server outlives a pause
 /// between two folders.
 const IDLE_EXIT: Duration = Duration::from_secs(120);
+/// A request that takes longer than this is stuck (a hung driver, a model
+/// that never finishes loading) and holds a worker, possibly the renderer
+/// too, for good. The provider gave up on it long ago (30 seconds), so the
+/// server quits: the next thumbnail starts a fresh one.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 struct Pipe(HANDLE);
 
@@ -100,12 +105,19 @@ struct State {
     active: AtomicUsize,
     /// Milliseconds since `started` of the last finished request.
     last_activity: AtomicU64,
+    /// Per worker: milliseconds since `started` at which its current
+    /// request began, 0 while it has none.
+    busy_since: [AtomicU64; WORKERS],
     started: Instant,
 }
 
 impl State {
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
     fn touch(&self) {
-        self.last_activity.store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.last_activity.store(self.now_ms(), Ordering::Relaxed);
     }
 }
 
@@ -120,14 +132,20 @@ pub fn run(software: bool) -> i32 {
     // is exclusive, a second server simply leaves.
     let Some(first) = create_pipe(&name, true) else { return 0 };
 
-    let state = Arc::new(State { software, active: AtomicUsize::new(0), last_activity: AtomicU64::new(0), started: Instant::now() });
+    let state = Arc::new(State {
+        software,
+        active: AtomicUsize::new(0),
+        last_activity: AtomicU64::new(0),
+        busy_since: std::array::from_fn(|_| AtomicU64::new(0)),
+        started: Instant::now(),
+    });
 
     // Create the device and compile the pipelines while the first request
     // is still on its way.
     std::thread::spawn(move || crate::native::warm_up(software));
 
     let mut first = Some(first);
-    for _ in 0..WORKERS {
+    for index in 0..WORKERS {
         let pipe = match first.take() {
             Some(p) => p,
             None => match create_pipe(&name, false) {
@@ -136,28 +154,40 @@ pub fn run(software: bool) -> i32 {
             },
         };
         let state = state.clone();
-        std::thread::spawn(move || worker(pipe, &state));
+        std::thread::spawn(move || worker(pipe, &state, index));
     }
 
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let idle_ms = state.started.elapsed().as_millis() as u64 - state.last_activity.load(Ordering::Relaxed);
+        let now = state.now_ms();
+        // A stuck request: leaving ends the process, its threads included.
+        let stuck = state.busy_since.iter().any(|since| {
+            let since = since.load(Ordering::Relaxed);
+            since != 0 && now.saturating_sub(since) > REQUEST_TIMEOUT.as_millis() as u64
+        });
+        if stuck {
+            return 1;
+        }
+        // Saturating: a worker may finish between the two readings.
+        let idle_ms = now.saturating_sub(state.last_activity.load(Ordering::Relaxed));
         if state.active.load(Ordering::Relaxed) == 0 && idle_ms > IDLE_EXIT.as_millis() as u64 {
             return 0;
         }
     }
 }
 
-fn worker(mut pipe: Pipe, state: &State) {
+fn worker(mut pipe: Pipe, state: &State, index: usize) {
     loop {
         let connected = unsafe { ConnectNamedPipe(pipe.0, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
         if connected {
             state.active.fetch_add(1, Ordering::Relaxed);
+            state.busy_since[index].store(state.now_ms().max(1), Ordering::Relaxed);
             serve(&mut pipe, state);
             unsafe {
                 FlushFileBuffers(pipe.0);
                 DisconnectNamedPipe(pipe.0);
             }
+            state.busy_since[index].store(0, Ordering::Relaxed);
             state.touch();
             state.active.fetch_sub(1, Ordering::Relaxed);
         } else {

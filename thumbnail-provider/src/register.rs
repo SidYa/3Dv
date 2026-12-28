@@ -73,13 +73,46 @@ fn write_dword(root: Reg::HKEY, sub: &str, name: &str, value: u32) -> HRESULT {
     hresult(err)
 }
 
-fn delete_both_roots(sub: &str) {
+fn delete_tree(root: Reg::HKEY, sub: &str) {
     let w = wide(sub);
+    unsafe {
+        Reg::RegDeleteTreeW(root, w.as_ptr());
+        Reg::RegDeleteKeyW(root, w.as_ptr());
+    }
+}
+
+fn delete_both_roots(sub: &str) {
     for root in [Reg::HKEY_CURRENT_USER, Reg::HKEY_LOCAL_MACHINE] {
-        unsafe {
-            Reg::RegDeleteTreeW(root, w.as_ptr());
-            Reg::RegDeleteKeyW(root, w.as_ptr());
-        }
+        delete_tree(root, sub);
+    }
+}
+
+/// The default value of a key, when there is one and it is a string.
+fn read_default(root: Reg::HKEY, sub: &str) -> Option<String> {
+    let sub = wide(sub);
+    let mut buf = [0u16; 512];
+    let mut size = (buf.len() * 2) as u32;
+    let err = unsafe { Reg::RegGetValueW(root, sub.as_ptr(), std::ptr::null(), Reg::RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) };
+    if err != ERROR_SUCCESS {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn default_is(root: Reg::HKEY, sub: &str, expected: &str) -> bool {
+    read_default(root, sub).is_some_and(|v| v.eq_ignore_ascii_case(expected))
+}
+
+fn delete_default(root: Reg::HKEY, sub: &str) {
+    let w = wide(sub);
+    let mut key: Reg::HKEY = std::ptr::null_mut();
+    if unsafe { Reg::RegOpenKeyExW(root, w.as_ptr(), 0, Reg::KEY_SET_VALUE, &mut key) } != ERROR_SUCCESS {
+        return;
+    }
+    unsafe {
+        Reg::RegDeleteValueW(key, std::ptr::null());
+        Reg::RegCloseKey(key);
     }
 }
 
@@ -132,6 +165,30 @@ fn cleanup(clsid: &str) {
     delete_if_empty_both_roots("Software\\Classes\\3Dv.Viewer");
 }
 
+/// What "Set as Default Viewer" wrote (core/src/assoc.rs): the 3Dv ProgIDs,
+/// the extensions pointing at them and the extension-level thumbnail
+/// handler. Left behind, the handler names a class that is gone, which
+/// kills the thumbnails of every other application, and a double click
+/// starts a program that is gone. Only what still points at 3Dv is removed:
+/// an extension another application has taken over since stays as it is.
+fn remove_associations(clsid: &str) {
+    for (ext, prog_id) in EXTENSIONS.iter().zip(PROG_IDS) {
+        let ext_key = format!("Software\\Classes\\{ext}");
+        let handler = format!("{ext_key}\\ShellEx\\{THUMBNAIL_HANDLER}");
+        for root in [Reg::HKEY_CURRENT_USER, Reg::HKEY_LOCAL_MACHINE] {
+            if default_is(root, &handler, clsid) {
+                delete_tree(root, &handler);
+            }
+            if default_is(root, &ext_key, prog_id) {
+                delete_default(root, &ext_key);
+            }
+            delete_tree(root, &format!("Software\\Classes\\{prog_id}"));
+        }
+        delete_if_empty_both_roots(&format!("{ext_key}\\ShellEx"));
+        delete_if_empty_both_roots(&ext_key);
+    }
+}
+
 pub fn register(module_path: &str) -> HRESULT {
     let clsid = clsid_string(&CLSID_THUMBNAIL_PROVIDER);
     // Clean up any previous registrations first.
@@ -173,7 +230,9 @@ pub fn register(module_path: &str) -> HRESULT {
 }
 
 pub fn unregister() -> HRESULT {
-    cleanup(&clsid_string(&CLSID_THUMBNAIL_PROVIDER));
+    let clsid = clsid_string(&CLSID_THUMBNAIL_PROVIDER);
+    cleanup(&clsid);
+    remove_associations(&clsid);
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) };
     S_OK
 }

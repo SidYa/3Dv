@@ -116,7 +116,12 @@ export function tunePointSize(object: THREE.Object3D, worldRadius: number) {
 function disposeMaterial(material: any) {
     for (const key of Object.keys(material)) {
         const value = material[key];
-        if (value && value.isTexture) value.dispose();
+        if (!value || !value.isTexture) continue;
+        // GLTFLoader decodes into ImageBitmaps, which hold their pixels
+        // until closed.
+        const image = value.source?.data;
+        if (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) image.close();
+        value.dispose();
     }
     material.dispose();
 }
@@ -125,6 +130,8 @@ export function disposeObject(object: THREE.Object3D | null) {
     if (!object) return;
     object.traverse((child: any) => {
         if (child.geometry) child.geometry.dispose();
+        // The bone texture of a skinned mesh.
+        if (child.isSkinnedMesh && child.skeleton) child.skeleton.dispose();
         if (!child.material) return;
         if (Array.isArray(child.material)) child.material.forEach(disposeMaterial);
         else disposeMaterial(child.material);

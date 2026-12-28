@@ -50,7 +50,7 @@ pub fn load(path: &Path) -> Result<Vec<u8>, LoadError> {
             }
         }
     }
-    Ok(encode(&nodes, &geometries))
+    encode(&nodes, &geometries)
 }
 
 // --- reading: BinaryParser / BinaryReader ---------------------------------------
@@ -171,6 +171,10 @@ fn parse_node(r: &mut Reader, version: u32, depth: usize) -> Result<Option<Node>
     if end == 0 {
         return Ok(None);
     }
+    // A property is a type byte and at least one byte of value.
+    if count > ((r.data.len() - r.offset) / 2) as u64 {
+        return Err(invalid("FBX: more properties than the file holds"));
+    }
     let mut props = Vec::new();
     for _ in 0..count {
         props.push(parse_property(r)?);
@@ -242,11 +246,19 @@ fn element_size(kind: u8) -> usize {
 }
 
 /// fflate's unzlibSync: the zlib header is checked, the checksum is not.
-fn unzlib(data: &[u8]) -> Result<Vec<u8>, LoadError> {
+/// No more than `limit` bytes are inflated (the array's declared size: the
+/// rest is never read), so a small file cannot ask for unbounded memory.
+fn unzlib(data: &[u8], limit: usize) -> Result<Vec<u8>, LoadError> {
     if data.len() < 2 || (data[0] & 15) != 8 || (data[0] >> 4) > 7 || ((data[0] as u32) << 8 | data[1] as u32) % 31 != 0 || data[1] & 32 != 0 {
         return Err(invalid("FBX: invalid zlib data"));
     }
-    miniz_oxide::inflate::decompress_to_vec(&data[2..]).map_err(|e| invalid(format!("FBX: inflate failed ({:?})", e.status)))
+    match miniz_oxide::inflate::decompress_to_vec_with_limit(&data[2..], limit.max(1)) {
+        Ok(raw) => Ok(raw),
+        // The stream holds more than the array declares: the first `limit`
+        // bytes are all that is used.
+        Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) && e.output.len() >= limit => Ok(e.output),
+        Err(e) => Err(invalid(format!("FBX: inflate failed ({:?})", e.status))),
+    }
 }
 
 /// Inflates every Deflated property, the big ones spread over threads.
@@ -266,7 +278,7 @@ fn inflate_all(nodes: &mut [Node], data: &[u8]) -> Result<(), LoadError> {
     let inflate = |p: &mut Prop| -> Result<(), LoadError> {
         let Prop::Deflated(kind, len, range) = p else { return Ok(()) };
         let bytes = *len * element_size(*kind);
-        let raw = unzlib(&data[range.clone()])?;
+        let raw = unzlib(&data[range.clone()], bytes)?;
         if raw.len() < bytes {
             return Err(invalid("FBX: array shorter than declared"));
         }
@@ -747,10 +759,15 @@ enum Positions<'a> {
 
 impl Positions<'_> {
     fn at(&self, i: f64) -> f64 {
-        let Some(i) = as_index(i) else { return f64::NAN };
+        self.at_or(i, f64::NAN)
+    }
+
+    /// `positions[i]`, or `missing` where JS reads undefined.
+    fn at_or(&self, i: f64, missing: f64) -> f64 {
+        let Some(i) = as_index(i) else { return missing };
         match self {
-            Positions::F64(p) => p.get(i).copied().unwrap_or(f64::NAN),
-            Positions::F32(p) => p.get(i).map(|&v| v as f64).unwrap_or(f64::NAN),
+            Positions::F64(p) => p.get(i).copied().unwrap_or(missing),
+            Positions::F32(p) => p.get(i).map(|&v| v as f64).unwrap_or(missing),
         }
     }
 }
@@ -1017,7 +1034,8 @@ impl<'a> GeoInfo<'a> {
                 },
             };
             tri.vertices.clear();
-            tri.vertices.extend(face.positions.chunks_exact(3).map(|c| [positions.at(c[0]), positions.at(c[1]), positions.at(c[2])]));
+            // new Vector3(x, y, z): a missing coordinate is the default, 0.
+            tri.vertices.extend(face.positions.chunks_exact(3).map(|c| [positions.at_or(c[0], 0.0), positions.at_or(c[1], 0.0), positions.at_or(c[2], 0.0)]));
             tri.triangulate_face();
             &tri.faces
         } else {
@@ -1209,9 +1227,18 @@ struct Triangulator {
     nodes: Vec<ENode>,
     data: Vec<f64>,
     triangles: Vec<usize>,
+    /// Steps earcut may still take on this polygon; negative: given up.
+    budget: std::cell::Cell<i64>,
+    /// Nested split_earcut() calls.
+    depth: u32,
 }
 
 const NIL: usize = usize::MAX;
+
+/// Nested polygon splits allowed: each is four stack frames, and the worker
+/// threads have 2 MB of stack. FBXLoader itself runs out of stack long
+/// before a sane polygon gets here.
+const MAX_SPLIT_DEPTH: u32 = 512;
 
 #[derive(Clone)]
 struct ENode {
@@ -1254,9 +1281,33 @@ impl Triangulator {
         if l > 4 && self.data[l - 2] == self.data[0] && self.data[l - 1] == self.data[1] {
             self.data.truncate(l - 2);
         }
+        // Earcut is cubic at worst and recursive: a polygon that costs far
+        // more than any real one does (a huge self-intersecting contour) is
+        // cut as a fan instead of hanging the load or overflowing the stack.
+        let count = self.vertices.len();
+        self.budget.set((1_000_000 + 4_000 * count as i64).min(400_000_000));
+        self.depth = 0;
         self.earcut();
+        if self.spent() {
+            self.triangles.clear();
+            for i in 1..count.saturating_sub(1) {
+                self.triangles.extend_from_slice(&[0, i, i + 1]);
+            }
+        }
         self.faces.clear();
         self.faces.extend(self.triangles.chunks_exact(3).map(|c| [c[0], c[1], c[2]]));
+    }
+
+    /// Counts one step of work against the polygon's budget.
+    #[inline]
+    fn spend(&self) {
+        self.budget.set(self.budget.get() - 1);
+    }
+
+    /// Whether the budget is used up: the result is then abandoned.
+    #[inline]
+    fn spent(&self) -> bool {
+        self.budget.get() < 0
     }
 
     // earcut 3.0.2, without holes, dim 2.
@@ -1385,6 +1436,7 @@ impl Triangulator {
         let mut end = if end == NIL { start } else { end };
         let mut p = start;
         loop {
+            self.spend();
             let mut again = false;
             let next = self.nodes[p].next;
             let prev = self.nodes[p].prev;
@@ -1407,7 +1459,7 @@ impl Triangulator {
     }
 
     fn earcut_linked(&mut self, ear: usize, min_x: f64, min_y: f64, inv_size: f64, pass: u8) {
-        if ear == NIL {
+        if ear == NIL || self.spent() {
             return;
         }
         let mut ear = ear;
@@ -1416,6 +1468,10 @@ impl Triangulator {
         }
         let mut stop = ear;
         while self.nodes[ear].prev != self.nodes[ear].next {
+            self.spend();
+            if self.spent() {
+                return;
+            }
             let prev = self.nodes[ear].prev;
             let next = self.nodes[ear].next;
             let is_ear = if truthy(inv_size) { self.is_ear_hashed(ear, min_x, min_y, inv_size) } else { self.is_ear(ear) };
@@ -1470,6 +1526,7 @@ impl Triangulator {
         let bb = self.bbox(a, b, c);
         let mut p = self.nodes[c].next;
         while p != a {
+            self.spend();
             if self.blocks(p, a, b, c, bb, false) {
                 return false;
             }
@@ -1491,6 +1548,7 @@ impl Triangulator {
         let mut p = self.nodes[ear].prev_z;
         let mut n = self.nodes[ear].next_z;
         while p != NIL && self.nodes[p].z >= min_z && n != NIL && self.nodes[n].z <= max_z {
+            self.spend();
             if self.blocks(p, a, b, c, bb, true) {
                 return false;
             }
@@ -1501,12 +1559,14 @@ impl Triangulator {
             n = self.nodes[n].next_z;
         }
         while p != NIL && self.nodes[p].z >= min_z {
+            self.spend();
             if self.blocks(p, a, b, c, bb, true) {
                 return false;
             }
             p = self.nodes[p].prev_z;
         }
         while n != NIL && self.nodes[n].z <= max_z {
+            self.spend();
             if self.blocks(n, a, b, c, bb, true) {
                 return false;
             }
@@ -1519,6 +1579,7 @@ impl Triangulator {
         let mut start = start;
         let mut p = start;
         loop {
+            self.spend();
             let a = self.nodes[p].prev;
             let pn = self.nodes[p].next;
             let b = self.nodes[pn].next;
@@ -1538,18 +1599,28 @@ impl Triangulator {
     }
 
     fn split_earcut(&mut self, start: usize, min_x: f64, min_y: f64, inv_size: f64) {
+        if self.depth >= MAX_SPLIT_DEPTH {
+            self.budget.set(-1);
+            return;
+        }
         let mut a = start;
         loop {
             let mut b = self.nodes[self.nodes[a].next].next;
             while b != self.nodes[a].prev {
+                self.spend();
+                if self.spent() {
+                    return;
+                }
                 if self.nodes[a].i != self.nodes[b].i && self.is_valid_diagonal(a, b) {
                     let c = self.split_polygon(a, b);
                     let an = self.nodes[a].next;
                     let a2 = self.filter_points(a, an);
                     let cn = self.nodes[c].next;
                     let c2 = self.filter_points(c, cn);
+                    self.depth += 1;
                     self.earcut_linked(a2, min_x, min_y, inv_size, 0);
                     self.earcut_linked(c2, min_x, min_y, inv_size, 0);
+                    self.depth -= 1;
                     return;
                 }
                 b = self.nodes[b].next;
@@ -1564,6 +1635,7 @@ impl Triangulator {
     fn index_curve(&mut self, start: usize, min_x: f64, min_y: f64, inv_size: f64) {
         let mut p = start;
         loop {
+            self.spend();
             if self.nodes[p].z == 0 {
                 self.nodes[p].z = z_order(self.nodes[p].x, self.nodes[p].y, min_x, min_y, inv_size);
             }
@@ -1658,6 +1730,7 @@ impl Triangulator {
         let (ai, bi) = (self.nodes[a].i, self.nodes[b].i);
         let mut p = a;
         loop {
+            self.spend();
             let pn = self.nodes[p].next;
             if self.nodes[p].i != ai && self.nodes[pn].i != ai && self.nodes[p].i != bi && self.nodes[pn].i != bi && self.intersects(p, pn, a, b) {
                 return true;
@@ -1684,6 +1757,7 @@ impl Triangulator {
         let px = (self.nodes[a].x + self.nodes[b].x) / 2.0;
         let py = (self.nodes[a].y + self.nodes[b].y) / 2.0;
         loop {
+            self.spend();
             let n = &self.nodes[p];
             let nx = &self.nodes[n.next];
             if ((n.y > py) != (nx.y > py)) && nx.y != n.y && (px < (nx.x - n.x) * (py - n.y) / (nx.y - n.y) + n.x) {
@@ -1827,7 +1901,7 @@ fn floats(out: &mut String, blob: &mut Blob, v: &[f32]) {
     let _ = write!(out, "[{off},{}]", v.len());
 }
 
-fn encode(nodes: &[Node], geometries: &Geometries) -> Vec<u8> {
+fn encode(nodes: &[Node], geometries: &Geometries) -> Result<Vec<u8>, LoadError> {
     let mut blob = Blob { data: Vec::new() };
     let mut json = String::from(r#"{"nodes":["#);
     for (i, n) in nodes.iter().enumerate() {
@@ -1899,15 +1973,17 @@ fn encode(nodes: &[Node], geometries: &Geometries) -> Vec<u8> {
     }
     json.push_str("]}");
 
+    // The length is a u32 in the header.
+    let json_len = u32::try_from(json.len()).map_err(|_| LoadError::Unsupported("FBX: node tree too large".into()))?;
     let mut out = Vec::with_capacity(16 + json.len() + blob.data.len());
     out.extend_from_slice(b"3DVF");
-    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json_len.to_le_bytes());
     out.extend_from_slice(json.as_bytes());
     while out.len() % 8 != 0 {
         out.push(b' ');
     }
     out.extend_from_slice(&blob.data);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

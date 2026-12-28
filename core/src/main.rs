@@ -17,6 +17,32 @@ const MODEL_EXTS: &[&str] = &["glb", "gltf", "obj", "fbx", "stl", "ply", "dae", 
 
 struct PendingFiles(Mutex<Vec<String>>);
 
+/// Labels of the windows whose page has asked for its initial file. Only
+/// from then on does the page hear an `open-file` event; before that a file
+/// goes to PendingFiles, where the page fetches it.
+struct ReadyWindows(Mutex<Vec<String>>);
+
+fn is_window_ready(app: &AppHandle, label: &str) -> bool {
+    app.try_state::<ReadyWindows>()
+        .map(|state| state.0.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l == label))
+        .unwrap_or(false)
+}
+
+fn set_window_ready(app: &AppHandle, label: &str, ready: bool) {
+    if let Some(state) = app.try_state::<ReadyWindows>() {
+        let mut labels = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        labels.retain(|l| l != label);
+        if ready {
+            labels.push(label.to_string());
+        }
+    }
+}
+
+/// Set once setup has created the main window (macOS delivers the files of
+/// a cold start before that).
+#[cfg(target_os = "macos")]
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn push_pending_file(app: &AppHandle, file: String) {
     if let Some(state) = app.try_state::<PendingFiles>() {
         if let Ok(mut pending) = state.0.lock() {
@@ -38,6 +64,15 @@ fn find_model_arg(args: &[String]) -> Option<String> {
         .skip(1)
         .find(|a| !a.starts_with('-') && is_supported_model(a))
         .cloned()
+}
+
+/// A second instance's relative path is relative to its own working
+/// directory, not to ours.
+fn resolve_against(cwd: &str, file: String) -> String {
+    if cwd.is_empty() || Path::new(&file).is_absolute() {
+        return file;
+    }
+    Path::new(cwd).join(&file).to_string_lossy().into_owned()
 }
 
 #[derive(Clone)]
@@ -185,7 +220,9 @@ fn theme_setting(app: &AppHandle) -> Option<bool> {
 }
 
 #[tauri::command]
-fn get_initial_file(state: State<'_, PendingFiles>) -> Option<String> {
+fn get_initial_file(app: AppHandle, window: tauri::Window, state: State<'_, PendingFiles>) -> Option<String> {
+    // From here on the page listens for `open-file` itself.
+    set_window_ready(&app, window.label(), true);
     let mut pending = state.0.lock().ok()?;
     if pending.is_empty() {
         None
@@ -194,8 +231,9 @@ fn get_initial_file(state: State<'_, PendingFiles>) -> Option<String> {
     }
 }
 
-// Second instance / macOS open-file: reuse the main window in single-window
-// mode, otherwise open the file in a fresh viewer window.
+// A second instance, or macOS handing over a file (RunEvent::Opened in
+// run_app): reuse the main window in single-window mode, otherwise open the
+// file in a fresh viewer window.
 fn open_in_viewer(app: &AppHandle, file: Option<String>) {
     let single = settings_path(app)
         .map(|p| read_settings_file(&p))
@@ -210,7 +248,17 @@ fn open_in_viewer(app: &AppHandle, file: Option<String>) {
             // emit() would broadcast to every viewer window; only main
             // should open the file.
             if let Some(f) = file {
-                let _ = win.emit_to("main", "open-file", f);
+                if is_window_ready(app, "main") {
+                    let _ = win.emit_to("main", "open-file", f);
+                } else if let Some(state) = app.try_state::<PendingFiles>() {
+                    // The page is still loading and would miss the event:
+                    // it fetches this file with get_initial_file instead.
+                    // One window shows one model, so the latest replaces
+                    // whatever was waiting.
+                    let mut pending = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                    pending.clear();
+                    pending.push(f);
+                }
             }
             return;
         }
@@ -234,6 +282,9 @@ fn create_viewer_window(app: &AppHandle) {
             n += 1;
         }
     };
+    // A label can be reused after its window closed; the new page has not
+    // asked for its file yet.
+    set_window_ready(app, &label, false);
     let dark = theme_setting(app);
     let builder = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
         .title("3Dv")
@@ -269,8 +320,18 @@ fn create_viewer_window(app: &AppHandle) {
     }
 }
 
+// Async, and the dialog on a blocking thread: a plain command runs on the
+// main thread, where a blocking dialog freezes the window or (GTK, macOS)
+// never returns at all.
 #[tauri::command]
-fn show_open_dialog(app: AppHandle, window: tauri::Window) -> Option<String> {
+async fn show_open_dialog(app: AppHandle, window: tauri::Window) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || pick_model(app, window))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn pick_model(app: AppHandle, window: tauri::Window) -> Option<String> {
     let settings = match settings_path(&app) {
         Some(p) => read_settings_file(&p),
         None => serde_json::json!({}),
@@ -293,9 +354,12 @@ fn show_open_dialog(app: AppHandle, window: tauri::Window) -> Option<String> {
     Some(path)
 }
 
+// Off the main thread: it waits for reg.exe and regsvr32.
 #[tauri::command]
-fn set_as_default(app: AppHandle) -> bool {
-    assoc::set_as_default(&app)
+async fn set_as_default(app: AppHandle) -> bool {
+    tauri::async_runtime::spawn_blocking(move || assoc::set_as_default(&app))
+        .await
+        .unwrap_or(false)
 }
 
 // Large OBJ / PLY / STL files parse several times faster in Rust, off the UI
@@ -372,6 +436,7 @@ fn run_app(initial: Option<String>) {
     let pending = Mutex::new(initial.into_iter().collect::<Vec<String>>());
     let builder = tauri::Builder::default()
         .manage(PendingFiles(pending))
+        .manage(ReadyWindows(Mutex::new(Vec::new())))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
@@ -386,25 +451,53 @@ fn run_app(initial: Option<String>) {
             generate_thumbnail,
             set_as_default
         ])
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            let file = find_model_arg(&argv).filter(|f| is_supported_model(f));
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            let file = find_model_arg(&argv).map(|f| resolve_against(&cwd, f));
             open_in_viewer(app, file);
         }));
 
-    builder
+    let app = builder
         .setup(move |app| {
             let handle = app.handle().clone();
             // The main window is created here rather than from the config
             // ("create": false) so that it starts hidden with the viewer's
             // background, see create_viewer_window.
             create_viewer_window(&handle);
+            #[cfg(target_os = "macos")]
+            STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
             // Housekeeping, off the startup path.
             let profiles = app.path().app_local_data_dir().ok().map(|d| d.join("thumb-profiles"));
             std::thread::spawn(move || thumb::remove_legacy_cache(profiles));
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("failed to run 3Dv");
+
+    app.run(|_app, _event| {
+        #[cfg(target_os = "macos")]
+        open_from_finder(_app, _event);
+    });
+}
+
+// macOS hands over the files of Finder (a double click, "Open With", a drop
+// on the Dock icon) as an event, never as arguments.
+#[cfg(target_os = "macos")]
+fn open_from_finder(app: &AppHandle, event: tauri::RunEvent) {
+    let tauri::RunEvent::Opened { urls } = event else { return };
+    for url in urls {
+        let Ok(path) = url.to_file_path() else { continue };
+        let file = path.to_string_lossy().into_owned();
+        if !is_supported_model(&file) {
+            continue;
+        }
+        if STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+            open_in_viewer(app, Some(file));
+        } else {
+            // Before setup: the main window it creates fetches the file
+            // with get_initial_file.
+            push_pending_file(app, file);
+        }
+    }
 }
 
 fn main() {

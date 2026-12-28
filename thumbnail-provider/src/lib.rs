@@ -248,7 +248,7 @@ fn thumbnail(path: &str, cx: u32) -> Option<*mut c_void> {
         Answer::NoPicture => return None,
         Answer::Unavailable => {}
     }
-    let (w, h, rgba) = run_cli(&exe, path)?;
+    let (w, h, rgba) = run_cli(&exe, path, size)?;
     let (w, h, rgba) = fit(w, h, rgba, cx.max(1));
     let bgra: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
     dib_section(w, h, &bgra)
@@ -497,12 +497,14 @@ fn ask_server(exe: &str, path: &str, size: u32) -> Answer {
 /// the handle closes - on timeout, and also if Explorer itself goes away
 /// mid-render, so no orphaned 3Dv processes are ever left running.
 /// Returns the CLI's exit code, or 1 when it could not run to completion.
-fn run_cli_once(exe: &str, model: &str, output: &str, software: bool) -> u32 {
+fn run_cli_once(exe: &str, model: &str, output: &str, size: u32, software: bool) -> u32 {
     let mut cmd = format!("\"{exe}\"");
     if software {
         cmd.push_str(" --3dv-software");
     }
-    cmd.push_str(&format!(" 3dv-thumbnail \"{model}\" \"{output}\""));
+    // The size Explorer asked for: the CLI's own default is 256, which
+    // would be scaled up into a blurred large thumbnail.
+    cmd.push_str(&format!(" 3dv-thumbnail \"{model}\" \"{output}\" --size {size}"));
     let mut command = wide(&cmd);
     let job = kill_on_close_job();
     let mut si: Th::STARTUPINFOW = unsafe { std::mem::zeroed() };
@@ -568,7 +570,7 @@ fn temp_output() -> Option<String> {
 }
 
 /// The CLI's PNG as RGBA, or None.
-fn run_cli(exe: &str, model: &str) -> Option<(u32, u32, Vec<u8>)> {
+fn run_cli(exe: &str, model: &str, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     let name = wide(CLI_SEMAPHORE);
     let semaphore = unsafe { Th::CreateSemaphoreW(std::ptr::null(), MAX_CONCURRENT_CLI, MAX_CONCURRENT_CLI, name.as_ptr()) };
     if !semaphore.is_null() && unsafe { Th::WaitForSingleObject(semaphore, CLI_QUEUE_TIMEOUT_MS) } != F::WAIT_OBJECT_0 {
@@ -578,9 +580,9 @@ fn run_cli(exe: &str, model: &str) -> Option<(u32, u32, Vec<u8>)> {
     let result = temp_output().and_then(|output| {
         // GPU first; a crashed or hung GPU run gets one more try on the
         // software renderer.
-        let mut code = run_cli_once(exe, model, &output, false);
+        let mut code = run_cli_once(exe, model, &output, size, false);
         if code != 0 && code != EXIT_NO_PICTURE {
-            code = run_cli_once(exe, model, &output, true);
+            code = run_cli_once(exe, model, &output, size, true);
         }
         let decoded = if code == 0 { std::fs::read(&output).ok().and_then(|png| decode_png(&png)) } else { None };
         let _ = std::fs::remove_file(&output);

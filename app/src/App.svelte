@@ -3,8 +3,9 @@
   import * as THREE from 'three';
   import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
   import { invoke } from '@tauri-apps/api/core';
-  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import type { UnlistenFn } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
   import { loadModelFile, areTexturesReady, dropFailedTextures, setTextureFailureListener } from './lib/loaders';
   import {
     configureRenderer,
@@ -327,7 +328,10 @@
       load: loadMs >= 1000 ? (loadMs / 1000).toFixed(2) + ' s' : Math.round(loadMs) + ' ms',
     };
     invoke<number>('file_size', { path: filePath })
-      .then((bytes) => (info.file = formatBytes(bytes)))
+      .then((bytes) => {
+        // null: the file could not be read any more.
+        if (bytes != null) info.file = formatBytes(bytes);
+      })
       .catch(() => {});
   }
 
@@ -396,6 +400,15 @@
     controls.saveState();
   }
 
+  // Back to the empty start screen; the title no longer names a model.
+  function failLoad(message: string) {
+    clearModel();
+    loading = false;
+    showToast(message);
+    showDrop = true;
+    setWindowTitle('');
+  }
+
   async function loadModel(filePath: string) {
     if (!isSupportedModel(filePath)) {
       showToast(t.fail_format);
@@ -420,9 +433,7 @@
     } catch (e) {
       console.error('Load failed:', e);
       if (token !== loadToken) return;
-      loading = false;
-      showToast(t.fail_load);
-      showDrop = true;
+      failLoad(t.fail_load);
       return;
     }
 
@@ -435,8 +446,9 @@
       currentModel = loaded.object;
 
       if (loaded.animations.length > 0) {
+        // Only the first clip: all of them at once would blend into one pose.
         mixer = new THREE.AnimationMixer(currentModel!);
-        loaded.animations.forEach((clip: THREE.AnimationClip) => mixer!.clipAction(clip).play());
+        mixer.clipAction(loaded.animations[0]).play();
       }
 
       // Textures that failed while the file was read; later failures arrive
@@ -451,10 +463,7 @@
       scene.add(currentModel!);
       const normalized = normalizeModel(currentModel!);
       if (!normalized) {
-        clearModel();
-        loading = false;
-        showToast(t.fail_empty);
-        showDrop = true;
+        failLoad(t.fail_empty);
         return;
       }
 
@@ -473,6 +482,8 @@
 
       updateInfoPanel(filePath, normalized.sourceSize, loaded.animations.length, currentModel!, performance.now() - started);
       loading = false;
+      // A drag that came and went during the load may have left it shown.
+      showDrop = false;
       setWindowTitle(filePath);
       texturesSettleUntil = Date.now() + TEXTURE_SETTLE_MS;
       requestRender();
@@ -481,10 +492,7 @@
       }, 1000);
     } catch (e) {
       console.error('Setup failed:', e);
-      clearModel();
-      loading = false;
-      showToast(t.fail_load);
-      showDrop = true;
+      if (token === loadToken) failLoad(t.fail_load);
     }
   }
 
@@ -535,7 +543,7 @@
   function onKeyDown(event: KeyboardEvent) {
     if (event.code === 'KeyO' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
-      openFileDialog();
+      if (!event.repeat) openFileDialog();
       return;
     }
     if (showLicenses) {
@@ -545,9 +553,16 @@
     }
     // The settings dialog handles its own keys (Escape, Enter).
     if (showSettings) return;
-    const tag = (event.target as HTMLElement)?.tagName;
-    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('input, select, textarea, [role="dialog"]')) return;
+    // Space belongs to a focused button: it presses it.
+    if (event.code === 'Space' && target?.closest('button, [role="button"]')) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
+    // A held key must not toggle over and over.
+    if (event.repeat) {
+      if (event.code === 'F11' || event.code === 'Space') event.preventDefault();
+      return;
+    }
 
     switch (event.code) {
       case 'KeyO':
@@ -594,14 +609,20 @@
     dragging = true;
   }
 
+  // The drag left, was dropped or cancelled: the drop zone stays only on the
+  // empty start screen, never over a model or a load in progress.
+  function endDrag() {
+    dragging = false;
+    showDrop = !currentModel && !loading;
+  }
+
   function onDragLeave(e: DragEvent) {
     e.preventDefault();
     e.stopPropagation();
     const leftWindow =
       e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight;
     if (!leftWindow) return;
-    dragging = false;
-    if (currentModel) showDrop = false;
+    endDrag();
   }
 
   function onDrop(e: DragEvent) {
@@ -609,8 +630,7 @@
     // the WebView from navigating away.
     e.preventDefault();
     e.stopPropagation();
-    dragging = false;
-    if (currentModel) showDrop = false;
+    endDrag();
   }
 
   let ready = false;
@@ -641,8 +661,10 @@
 
   onMount(async () => {
     let win: ReturnType<typeof getCurrentWindow> | null = null;
+    let webview: ReturnType<typeof getCurrentWebviewWindow> | null = null;
     try {
       win = getCurrentWindow();
+      webview = getCurrentWebviewWindow();
     } catch (_) {
       // Not running under Tauri (browser dev): HTML5 drop keeps working via
       // file pickers only.
@@ -652,10 +674,16 @@
     // another, a model opened with the app waits for all of them.
     const [, initial] = await Promise.all([
       prefs.load(),
-      invoke<string | null>('get_initial_file').catch(() => null),
-      listen<string>('open-file', (e) => openFile(e.payload))
-        .then((u) => unlistens.push(u))
-        .catch(() => {}),
+      // This window's listener only: a global listen() also receives the
+      // events Rust addresses to another window. It is registered before
+      // get_initial_file, which tells Rust this window can take open-file:
+      // a file sent in between would otherwise reach no one.
+      Promise.resolve(
+        webview
+          ?.listen<string>('open-file', (e) => openFile(e.payload))
+          .then((u) => unlistens.push(u))
+          .catch(() => {}),
+      ).then(() => invoke<string | null>('get_initial_file').catch(() => null)),
       win
         ?.onDragDropEvent((event) => {
           // Tauri swallows the HTML5 drag events, so the drop-zone
@@ -666,10 +694,12 @@
             dragging = true;
             return;
           }
-          dragging = false;
-          if (currentModel) showDrop = false;
+          endDrag();
           if (type === 'drop' && event.payload.paths.length > 0) {
-            openFile(event.payload.paths[0]);
+            const paths = event.payload.paths;
+            // The first model among the dropped files (a texture or .mtl may
+            // come first); none: the first file, for the unsupported notice.
+            openFile(paths.find(isSupportedModel) ?? paths[0]);
           }
         })
         .then((u) => unlistens.push(u))
@@ -695,6 +725,7 @@
     window.addEventListener('dragover', onDragOver as EventListener);
     window.addEventListener('dragleave', onDragLeave as EventListener);
     window.addEventListener('drop', onDrop as EventListener);
+    window.addEventListener('dragend', endDrag);
     document.addEventListener('keydown', onKeyDown);
 
     requestRender();
@@ -715,6 +746,7 @@
     window.removeEventListener('dragover', onDragOver as EventListener);
     window.removeEventListener('dragleave', onDragLeave as EventListener);
     window.removeEventListener('drop', onDrop as EventListener);
+    window.removeEventListener('dragend', endDrag);
     document.removeEventListener('keydown', onKeyDown);
     if (toastTimer) clearTimeout(toastTimer);
   });

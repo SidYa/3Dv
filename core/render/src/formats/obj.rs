@@ -16,9 +16,14 @@ use std::path::Path;
 
 use glam::{Vec2, Vec3};
 
-use super::LoadError;
+use super::{invalid, LoadError};
 use crate::scene::{srgb3, AlphaMode, Group, Material, Mesh, Placement, Scene, TextureRef, Topology, UvTransform, Wrap};
 use crate::texture::Textures;
+
+/// Most vertices a file may emit, the same bound as dae.rs: faces are
+/// unshared, so a short line of repeated corners grows into far more memory
+/// than the file takes.
+const MAX_VERTICES: usize = 1 << 25;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
@@ -112,6 +117,8 @@ struct State {
     normals: Vec<[f32; 3]>,
     colors: Vec<Option<[f32; 3]>>,
     uvs: Vec<[f32; 2]>,
+    /// Vertices emitted into the objects so far, held to MAX_VERTICES.
+    emitted: usize,
 }
 
 impl State {
@@ -171,6 +178,7 @@ impl State {
         } else {
             None
         };
+        self.emitted += 3;
         let o = self.object();
         o.positions.extend([pa, pb, pc]);
         for c in colors.into_iter().flatten() {
@@ -208,11 +216,15 @@ pub fn load(path: &Path, textures: &mut Textures) -> Result<Scene, LoadError> {
     let text = String::from_utf8_lossy(&bytes);
     let mut scene = Scene::default();
     let mtl = load_mtl(path, textures, &mut scene);
-    let state = parse(&text);
+    let state = parse(&text)?;
     build(state, mtl, scene)
 }
 
-fn parse(text: &str) -> State {
+fn too_many_vertices() -> LoadError {
+    invalid("OBJ with too many vertices")
+}
+
+fn parse(text: &str) -> Result<State, LoadError> {
     // OBJLoader: \r\n becomes \n, then a backslash at a line end joins the
     // next line. The copy is only made when there is such a continuation;
     // otherwise a trailing \r is cut per line, which is the same thing.
@@ -223,7 +235,7 @@ fn parse(text: &str) -> State {
     } else {
         text
     };
-    let mut state = State { objects: vec![Object::new(false)], vertices: Vec::new(), normals: Vec::new(), colors: Vec::new(), uvs: Vec::new() };
+    let mut state = State { objects: vec![Object::new(false)], vertices: Vec::new(), normals: Vec::new(), colors: Vec::new(), uvs: Vec::new(), emitted: 0 };
     let mut corners: Vec<[&str; 3]> = Vec::new();
     for raw in text.split('\n') {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
@@ -261,12 +273,19 @@ fn parse(text: &str) -> State {
             }
             for j in 1..corners.len() - 1 {
                 state.add_face([&corners[0], &corners[j], &corners[j + 1]]);
+                if state.emitted > MAX_VERTICES {
+                    return Err(too_many_vertices());
+                }
             }
         } else if first == b'l' {
             let parts: Vec<&str> = line[1..].trim().split(' ').collect();
             let vlen = state.vertices.len();
             let refs: Vec<&str> = if line.contains('/') { parts.iter().map(|p| p.split('/').next().unwrap_or("")).filter(|s| !s.is_empty()).collect() } else { parts };
             let points: Vec<[f32; 3]> = refs.iter().filter_map(|r| State::resolve(r, vlen)).map(|i| state.vertices[i]).collect();
+            state.emitted += points.len();
+            if state.emitted > MAX_VERTICES {
+                return Err(too_many_vertices());
+            }
             let o = state.object();
             o.kind = Kind::Line;
             o.positions.extend(points);
@@ -274,6 +293,10 @@ fn parse(text: &str) -> State {
             let vlen = state.vertices.len();
             let idx: Vec<usize> = line[1..].trim().split(' ').filter_map(|r| State::resolve(r, vlen)).collect();
             let pts: Vec<([f32; 3], Option<[f32; 3]>)> = idx.iter().map(|&i| (state.vertices[i], state.colors[i])).collect();
+            state.emitted += pts.len();
+            if state.emitted > MAX_VERTICES {
+                return Err(too_many_vertices());
+            }
             let o = state.object();
             o.kind = Kind::Points;
             for (p, c) in pts {
@@ -294,7 +317,7 @@ fn parse(text: &str) -> State {
     if let Some(o) = state.objects.last_mut() {
         o.finalize(true);
     }
-    state
+    Ok(state)
 }
 
 /// MTLLoader result: three materials by name, plus a plain white Phong for

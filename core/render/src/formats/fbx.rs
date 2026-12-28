@@ -39,8 +39,9 @@ pub fn load(path: &Path, textures: &mut Textures) -> Result<Scene, LoadError> {
 
     let mut scene = Scene::default();
     let mut materials: HashMap<u32, usize> = HashMap::new();
-    let mut default_material: Option<usize> = None;
-    let mut fallback_white: Option<usize> = None;
+    // Default materials, without and with vertex colours.
+    let mut default_material: [Option<usize>; 2] = [None; 2];
+    let mut fallback_white: [Option<usize>; 2] = [None; 2];
 
     for node in fbx.nodes.iter() {
         let Some(mesh) = node.mesh.as_ref() else { continue };
@@ -70,7 +71,7 @@ pub fn load(path: &Path, textures: &mut Textures) -> Result<Scene, LoadError> {
         }
         if ids.is_empty() {
             // MeshPhongMaterial({ color: 0xcccccc }).
-            let id = *default_material.get_or_insert_with(|| {
+            let id = *default_material[has_colors as usize].get_or_insert_with(|| {
                 let mut m = Material::phong();
                 m.color = Vec3::splat(srgb_to_linear(0xcc as f32 / 255.0));
                 m.vertex_colors = has_colors;
@@ -80,7 +81,7 @@ pub fn load(path: &Path, textures: &mut Textures) -> Result<Scene, LoadError> {
         }
 
         let skinned = mesh.skinned_position.exists && !mesh.skin_deformers.is_empty();
-        let built = build_mesh(mesh, &ids, &mut fallback_white, &mut scene, skinned);
+        let built = build_mesh(mesh, &ids, &mut fallback_white[has_colors as usize], &mut scene, skinned);
         let Some(mut built) = built else { continue };
 
         let placed = if skinned {
@@ -161,7 +162,11 @@ fn build_mesh(mesh: &ufbx::Mesh, ids: &[usize], fallback_white: &mut Option<usiz
         let material = if slot < ids.len() {
             ids[slot]
         } else {
-            *fallback_white.get_or_insert_with(|| scene.add_material(Material::phong()))
+            *fallback_white.get_or_insert_with(|| {
+                let mut m = Material::phong();
+                m.vertex_colors = color_attr.exists;
+                scene.add_material(m)
+            })
         };
         let start = positions.len() as u32;
         for &fi in faces {

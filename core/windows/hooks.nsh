@@ -3,8 +3,10 @@
 
 ; Before the files go: the Explorer thumbnail provider (registered by "Set as default"
 ; with regsvr32) is unregistered, so Explorer does not keep loading a DLL that is no
-; longer there. Not on an update: the new version installs to the same place and keeps
-; the registration.
+; longer there. Unregistering also removes the file associations "Set as default" wrote
+; (the 3Dv.Viewer.<ext> ProgIDs, the extensions that still point at them and their
+; thumbnail handler keys, see thumbnail-provider/src/register.rs). Not on an update: the
+; new version installs to the same place and keeps the registration.
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} $UpdateMode <> 1
     ${If} ${FileExists} "$INSTDIR\thumbnail-dll\3DvThumb.dll"

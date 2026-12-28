@@ -220,6 +220,16 @@ fn color(values: &Values, names: &[usize; 3], ty: Ty, round: bool) -> [f32; 4] {
     out
 }
 
+/// A face's vertex index. Anything that is not a whole number an index can
+/// hold becomes u32::MAX, which build() rejects as out of range.
+fn face_index(v: f64) -> u32 {
+    if v >= 0.0 && v < u32::MAX as f64 && v.fract() == 0.0 {
+        v as u32
+    } else {
+        u32::MAX
+    }
+}
+
 fn handle(buffers: &mut Buffers, element: &str, values: &Values, d: &Descriptor) {
     let get = |n: &usize| values.scalars[*n] as f32;
     if element == "vertex" {
@@ -239,15 +249,15 @@ fn handle(buffers: &mut Buffers, element: &str, values: &Values, d: &Descriptor)
         let Some(idx) = d.indices.map(|i| &values.lists[i]) else { return };
         let texcoord = d.texcoord.map(|i| &values.lists[i]);
         if idx.len() == 3 {
-            buffers.indices.extend([idx[0] as u32, idx[1] as u32, idx[2] as u32]);
+            buffers.indices.extend([face_index(idx[0]), face_index(idx[1]), face_index(idx[2])]);
             if let Some(t) = texcoord.filter(|t| t.len() == 6) {
                 for k in 0..3 {
                     buffers.face_uvs.push([t[k * 2] as f32, t[k * 2 + 1] as f32]);
                 }
             }
         } else if idx.len() == 4 {
-            buffers.indices.extend([idx[0] as u32, idx[1] as u32, idx[3] as u32]);
-            buffers.indices.extend([idx[1] as u32, idx[2] as u32, idx[3] as u32]);
+            buffers.indices.extend([face_index(idx[0]), face_index(idx[1]), face_index(idx[3])]);
+            buffers.indices.extend([face_index(idx[1]), face_index(idx[2]), face_index(idx[3])]);
         }
         if let Some((names, ty)) = &d.color {
             // Face colours are pushed unrounded, three per face.
@@ -263,14 +273,23 @@ pub fn load(path: &Path) -> Result<Scene, LoadError> {
     let mut buffers = Buffers::default();
     let body = &data[header.body_offset.min(data.len())..];
     match header.format {
-        Format::Ascii => parse_ascii(body, &header, &mut buffers),
-        Format::BinaryLe => parse_binary(body, &header, &mut buffers, true),
-        Format::BinaryBe => parse_binary(body, &header, &mut buffers, false),
+        Format::Ascii => parse_ascii(body, &header, &mut buffers)?,
+        Format::BinaryLe => parse_binary(body, &header, &mut buffers, true)?,
+        Format::BinaryBe => parse_binary(body, &header, &mut buffers, false)?,
     }
     build(buffers)
 }
 
-fn parse_ascii(body: &[u8], header: &Header, buffers: &mut Buffers) {
+/// The element count is the header's word: one that needs more than
+/// `available` bytes, at `min_size` bytes an element, is not in the file.
+fn check_count(element: &Element, min_size: usize, available: usize) -> Result<(), LoadError> {
+    match element.count.checked_mul(min_size) {
+        Some(needed) if needed <= available => Ok(()),
+        _ => Err(invalid("PLY element count exceeds the file")),
+    }
+}
+
+fn parse_ascii(body: &[u8], header: &Header, buffers: &mut Buffers) -> Result<(), LoadError> {
     let text = String::from_utf8_lossy(body);
     let mut tokens = text.split_ascii_whitespace();
     let number = |t: Option<&str>, ty: Ty| -> Option<f64> {
@@ -284,6 +303,14 @@ fn parse_ascii(body: &[u8], header: &Header, buffers: &mut Buffers) {
         }
     };
     'elements: for element in &header.elements {
+        // Nothing to read and nothing handle() would use: without this the
+        // loop below would run `count` times on no data at all.
+        if element.properties.is_empty() {
+            continue;
+        }
+        // A value per property, each a character and its separator (the
+        // file's last value may go without one).
+        check_count(element, element.properties.len() * 2, text.len().saturating_add(1))?;
         let d = descriptor(&element.properties);
         let mut values = Values::new(&element.properties);
         for _ in 0..element.count {
@@ -308,6 +335,7 @@ fn parse_ascii(body: &[u8], header: &Header, buffers: &mut Buffers) {
             handle(buffers, &element.name, &values, &d);
         }
     }
+    Ok(())
 }
 
 fn read(body: &[u8], at: usize, ty: Ty, le: bool) -> Option<f64> {
@@ -335,20 +363,33 @@ fn read(body: &[u8], at: usize, ty: Ty, le: bool) -> Option<f64> {
     })
 }
 
-fn parse_binary(body: &[u8], header: &Header, buffers: &mut Buffers, le: bool) {
+fn parse_binary(body: &[u8], header: &Header, buffers: &mut Buffers, le: bool) -> Result<(), LoadError> {
     let mut at = 0usize;
     for element in &header.elements {
+        // As in parse_ascii: no data to read, nothing to handle.
+        if element.properties.is_empty() {
+            continue;
+        }
+        // The smallest an element can be: its scalars, and the counts of its
+        // lists. `at` never passes the end of the body.
+        let min_size: usize = element.properties.iter().map(|p| p.list.unwrap_or(p.ty).size()).sum();
+        check_count(element, min_size, body.len() - at)?;
         let d = descriptor(&element.properties);
         let mut values = Values::new(&element.properties);
         for _ in 0..element.count {
             for (pi, p) in element.properties.iter().enumerate() {
                 match p.list {
                     Some(count_ty) => {
-                        let Some(n) = read(body, at, count_ty, le) else { return };
+                        let Some(n) = read(body, at, count_ty, le) else { return Ok(()) };
                         at += count_ty.size();
-                        let n = if n.is_finite() && n >= 0.0 { n as usize } else { 0 };
-                        if at + n * p.ty.size() > body.len() {
-                            return;
+                        if !n.is_finite() || n < 0.0 {
+                            return Err(invalid("PLY list count"));
+                        }
+                        // The cast saturates; the items have to be in the
+                        // bytes that are left.
+                        let n = n as usize;
+                        if n > (body.len() - at) / p.ty.size() {
+                            return Ok(());
                         }
                         let list = &mut values.lists[pi];
                         list.clear();
@@ -358,7 +399,7 @@ fn parse_binary(body: &[u8], header: &Header, buffers: &mut Buffers, le: bool) {
                         }
                     }
                     None => {
-                        let Some(v) = read(body, at, p.ty, le) else { return };
+                        let Some(v) = read(body, at, p.ty, le) else { return Ok(()) };
                         at += p.ty.size();
                         values.scalars[pi] = v;
                     }
@@ -367,6 +408,7 @@ fn parse_binary(body: &[u8], header: &Header, buffers: &mut Buffers, le: bool) {
             handle(buffers, &element.name, &values, &d);
         }
     }
+    Ok(())
 }
 
 /// PLYLoader postProcess() + loaders.ts asMesh / asPoints.

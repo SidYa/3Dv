@@ -147,6 +147,8 @@ struct Draw {
     count: u32,
     material: usize,
     pass: Pass,
+    /// Lines and points take another material group (unlit, never culled).
+    triangles: bool,
     depth: f32,
 }
 
@@ -469,9 +471,29 @@ impl Renderer {
         self.background = if light { BACKGROUND_LIGHT } else { BACKGROUND_DARK };
     }
 
-    /// Renders the scene into a `size`×`size` RGBA image (top row first).
+    /// The size `render` draws at when asked for `size`.
+    pub fn clamp_size(&self, size: u32) -> u32 {
+        size.clamp(16, self.max_texture.min(4096).max(16))
+    }
+
+    /// Renders the scene into a square RGBA image (top row first) of
+    /// `clamp_size(size)` pixels a side.
     pub fn render(&mut self, scene: &Scene, framing: &Framing, size: u32) -> Result<Vec<u8>, RenderError> {
-        let size = size.clamp(16, self.max_texture.min(4096));
+        // Validation and out-of-memory errors come back as RenderError::Gpu
+        // instead of reaching wgpu's panicking handler.
+        let out_of_memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = self.render_scoped(scene, framing, size);
+        let validation = pollster::block_on(validation.pop());
+        let out_of_memory = pollster::block_on(out_of_memory.pop());
+        if let Some(e) = validation.or(out_of_memory) {
+            return Err(RenderError::Gpu(e.to_string()));
+        }
+        result
+    }
+
+    fn render_scoped(&mut self, scene: &Scene, framing: &Framing, size: u32) -> Result<Vec<u8>, RenderError> {
+        let size = self.clamp_size(size);
 
         // --- camera: scene.ts frameObject() ---------------------------------
         let view_direction = Vec3::new(0.35, 0.3, 1.0).normalize();
@@ -550,7 +572,7 @@ impl Renderer {
             let z = view.transform_point3(mesh.origin).z;
             for g in &mesh.groups {
                 let m = &scene.materials[g.material];
-                let d = |pass| Draw { mesh: mi, start: g.start, count: g.count, material: g.material, pass, depth: z };
+                let d = |pass| Draw { mesh: mi, start: g.start, count: g.count, material: g.material, pass, triangles: mesh.topology == Topology::Triangles, depth: z };
                 if m.is_transmissive() && mesh.topology == Topology::Triangles {
                     transmissive.push(d(Pass::Normal));
                 } else if m.is_transparent() {
@@ -680,9 +702,9 @@ impl Renderer {
         let mut keys = Vec::with_capacity(draws.len());
         for d in draws {
             let topology = scene.meshes[d.mesh].topology;
-            if !cache.groups.contains_key(&(d.material, d.pass)) {
+            if !cache.groups.contains_key(&(d.material, d.pass, d.triangles)) {
                 let group = self.material_group(scene, d.material, d.pass, topology, &mut cache.textures);
-                cache.groups.insert((d.material, d.pass), group);
+                cache.groups.insert((d.material, d.pass, d.triangles), group);
             }
             keys.push(PipelineKey { hdr, ..pipeline_key(&scene.materials[d.material], topology) });
         }
@@ -722,7 +744,7 @@ impl Renderer {
         draws: &[Draw],
         keys: &[PipelineKey],
         meshes: &[(&wgpu::Buffer, Option<&wgpu::Buffer>, bool)],
-        materials: &HashMap<(usize, Pass), wgpu::BindGroup>,
+        materials: &HashMap<(usize, Pass, bool), wgpu::BindGroup>,
     ) {
         let hdr = msaa.format() == HDR_FORMAT;
         // The background: sRGB-encoded on the canvas, linear in the
@@ -755,7 +777,7 @@ impl Renderer {
         for (d, key) in draws.iter().zip(keys) {
             let (vertices, indices, points) = meshes[d.mesh];
             pass.set_pipeline(&self.pipelines[key]);
-            pass.set_bind_group(1, &materials[&(d.material, d.pass)], &[]);
+            pass.set_bind_group(1, &materials[&(d.material, d.pass, d.triangles)], &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             if points {
                 pass.draw(0..6, d.start..d.start + d.count);
@@ -863,7 +885,18 @@ impl Renderer {
         let mut views = Vec::with_capacity(SLOTS);
         let mut samplers = Vec::with_capacity(SLOTS);
         for (i, slot) in slots.iter().enumerate() {
-            match slot.filter(|t| t.image < scene.images.len()) {
+            // A missing or malformed image draws as no texture at all.
+            let max_texture = self.max_texture;
+            let usable = |t: &crate::scene::TextureRef| {
+                scene.images.get(t.image).is_some_and(|img| {
+                    img.width > 0
+                        && img.height > 0
+                        && img.width <= max_texture
+                        && img.height <= max_texture
+                        && img.rgba.len() as u64 == img.width as u64 * img.height as u64 * 4
+                })
+            };
+            match slot.filter(usable) {
                 Some(t) => {
                     present |= 1 << i;
                     if t.uv_set == 1 {
@@ -912,7 +945,8 @@ impl Renderer {
 #[derive(Default)]
 struct Cache {
     textures: HashMap<(usize, bool), wgpu::TextureView>,
-    groups: HashMap<(usize, Pass), wgpu::BindGroup>,
+    /// By material, pass and whether the mesh is made of triangles.
+    groups: HashMap<(usize, Pass, bool), wgpu::BindGroup>,
 }
 
 fn pipeline_key(m: &Material, topology: Topology) -> PipelineKey {

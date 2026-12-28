@@ -609,10 +609,11 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
             }
             tbn = mat3x3<f32>(t, b, normal);
         } else {
-            // getTangentFrame()
+            // getTangentFrame( - vViewPosition, ... ): the derivatives of
+            // the surface position, the negated q0 and q1.
             let N = normal;
-            let q1perp = cross(q1, N);
-            let q0perp = cross(N, q0);
+            let q1perp = cross(-q1, N);
+            let q0perp = cross(N, -q0);
             let T = q1perp * st0.x + q0perp * st1.x;
             let B = q1perp * st0.y + q0perp * st1.y;
             let det = max(dot(T, T), dot(B, B));
@@ -627,9 +628,9 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
         mapN = vec3<f32>(mapN.xy * material.extra.xy, mapN.z);
         normal = normalize(tbn * mapN);
     } else if has_texture(T_BUMP) {
-        // perturbNormalArb()
-        let vSigmaX = normalize(q0);
-        let vSigmaY = normalize(q1);
+        // perturbNormalArb( - vViewPosition, ... )
+        let vSigmaX = normalize(-q0);
+        let vSigmaY = normalize(-q1);
         let vN = normal;
         let R1 = cross(vSigmaY, vN);
         let R2 = cross(vN, vSigmaX);

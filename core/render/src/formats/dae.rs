@@ -15,6 +15,7 @@
 // Collada.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -39,6 +40,12 @@ const MAX_VERTICES: usize = 1 << 25;
 /// Polygons with more corners are fanned instead of ear-clipped, which keeps
 /// earcut's O(n^2) work and recursion bounded.
 const MAX_EARCUT_CORNERS: usize = 512;
+/// Ear-test steps one file may spend in earcut; once they are used up the
+/// remaining polygons are fanned. Far above what real files need.
+const MAX_EARCUT_WORK: u64 = 1 << 30;
+/// Accessor strides above this (no real source has one) make the source
+/// unusable, so a stride cannot multiply the gathered data without bound.
+const MAX_SOURCE_STRIDE: usize = 16;
 /// An index that is not a valid non-negative integer.
 const BAD_INDEX: u32 = u32::MAX;
 
@@ -67,6 +74,7 @@ pub fn load(path: &Path, textures: &mut Textures) -> Result<Scene, LoadError> {
         geometry_cache: HashMap::new(),
         source_cache: HashMap::new(),
         skin_cache: HashMap::new(),
+        earcut_budget: MAX_EARCUT_WORK,
         material_cache: HashMap::new(),
         line_material_cache: HashMap::new(),
         fallback_material: None,
@@ -76,12 +84,14 @@ pub fn load(path: &Path, textures: &mut Textures) -> Result<Scene, LoadError> {
 
     // ColladaLoader.parse: scene.rotation.set(-PI / 2, 0, 0) for Z_UP (the
     // text is compared as is, untrimmed) and scene.scale *= unit; Object3D
-    // composes both into its matrix.
+    // composes both into its matrix. Lenient: a unit that is not a positive
+    // finite number (NaN or a collapsed scene in three) counts as 1.
     let asset = child(collada, "asset");
     let unit = asset
         .and_then(|a| child(a, "unit"))
         .and_then(|u| u.attribute("meter"))
         .map(js_float)
+        .filter(|u| u.is_finite() && *u > 0.0)
         .unwrap_or(1.0);
     let z_up = asset.and_then(|a| child(a, "up_axis")).is_some_and(|u| text(u) == "Z_UP");
     let rotation = if z_up { DQuat::from_xyzw((-std::f64::consts::FRAC_PI_4).sin(), 0.0, 0.0, std::f64::consts::FRAC_PI_4.cos()) } else { DQuat::IDENTITY };
@@ -452,7 +462,7 @@ impl Source {
                 _ => {}
             }
         }
-        (stride > 0).then_some(Source { array, stride })
+        (stride > 0 && stride <= MAX_SOURCE_STRIDE).then_some(Source { array, stride })
     }
 }
 
@@ -549,29 +559,38 @@ impl<'a> Primitive<'a> {
     /// contributes, as a flat array with the source's stride. Lenient: where
     /// three would push nothing or NaN for a bad index, a zero item keeps the
     /// attributes aligned.
-    fn gather(&self, source: &Source, offset: usize) -> Vec<f32> {
+    fn gather(&self, source: &Source, offset: usize, earcut_budget: &Cell<u64>) -> Vec<f32> {
         let ss = source.stride;
         let zeros = vec![0f32; ss];
         let p = &self.p;
         let mut out = Vec::new();
         let push = |i: usize, out: &mut Vec<f32>| {
-            let item = p
-                .get(i + offset)
-                .filter(|&&v| v != BAD_INDEX)
-                .and_then(|&v| source.array.get(v as usize * ss..v as usize * ss + ss));
+            let item = p.get(i + offset).filter(|&&v| v != BAD_INDEX).and_then(|&v| {
+                let start = (v as usize).checked_mul(ss)?;
+                source.array.get(start..start.checked_add(ss)?)
+            });
             out.extend_from_slice(item.unwrap_or(&zeros));
         };
         let stride = self.stride;
+        // Nothing is gathered past the vertex budget: one item more than
+        // MAX_VERTICES is enough for `emit` to reject the file.
+        let limit = (MAX_VERTICES + 1).saturating_mul(ss);
         match &self.vcount {
             None => {
-                out.reserve(p.len() / stride * ss);
+                out.reserve((p.len() / stride).min(MAX_VERTICES + 1).saturating_mul(ss));
                 for i in (0..p.len()).step_by(stride) {
+                    if out.len() >= limit {
+                        break;
+                    }
                     push(i, &mut out);
                 }
             }
             Some(vcount) => {
                 let mut index = 0usize;
                 for &count in vcount {
+                    if out.len() >= limit {
+                        break;
+                    }
                     let count = count as usize;
                     let end = index.saturating_add(stride.saturating_mul(count));
                     // Lenient: polygons running past <p> are skipped.
@@ -590,7 +609,7 @@ impl<'a> Primitive<'a> {
                             }
                         }
                         n if n > 4 => {
-                            for k in self.triangulate(source, index, n) {
+                            for k in self.triangulate(source, index, n, earcut_budget) {
                                 push(index + stride * k, &mut out);
                             }
                         }
@@ -608,9 +627,10 @@ impl<'a> Primitive<'a> {
     /// triangulation. Faithful to three, the contour is read from the input
     /// being gathered (with the offset-0 index), so attributes of concave
     /// polygons can be triangulated differently from the positions.
-    fn triangulate(&self, source: &Source, index: usize, count: usize) -> Vec<usize> {
-        if count > MAX_EARCUT_CORNERS {
-            return (1..count - 1).flat_map(|k| [0, k, k + 1]).collect();
+    fn triangulate(&self, source: &Source, index: usize, count: usize, earcut_budget: &Cell<u64>) -> Vec<usize> {
+        let fan = || -> Vec<usize> { (1..count - 1).flat_map(|k| [0, k, k + 1]).collect() };
+        if count > MAX_EARCUT_CORNERS || earcut_budget.get() == 0 {
+            return fan();
         }
         // Reads past the source are `undefined`, which `new Vector3()`
         // replaces with its default 0.
@@ -618,7 +638,7 @@ impl<'a> Primitive<'a> {
         let corners: Vec<DVec3> = (0..count)
             .map(|k| {
                 let v = self.p[index + self.stride * k];
-                let base = if v == BAD_INDEX { usize::MAX - 2 } else { v as usize * source.stride };
+                let base = if v == BAD_INDEX { usize::MAX - 2 } else { (v as usize).saturating_mul(source.stride) };
                 DVec3::new(at(base), at(base.saturating_add(1)), at(base.saturating_add(2)))
             })
             .collect();
@@ -646,7 +666,10 @@ impl<'a> Primitive<'a> {
         if flat.len() > 2 && flat[flat.len() - 1] == flat[0] {
             flat.pop();
         }
-        let faces = earcut::triangulate(&flat);
+        // Out of budget part-way: the polygon is fanned as a whole.
+        let Some(faces) = earcut::triangulate(&flat, earcut_budget) else {
+            return fan();
+        };
         let mut out = Vec::with_capacity(faces.len());
         for f in faces.as_chunks::<3>().0 {
             if clockwise {
@@ -688,18 +711,27 @@ struct Part {
     material_keys: Vec<String>,
 }
 
-fn items3(flat: &[f32], stride: usize, out: &mut Vec<[f32; 3]>) {
+/// `start` is the vertex count before the current primitive: an attribute
+/// that earlier primitives did not have is padded up to it first, so its
+/// items stay aligned with the positions.
+fn items3(flat: &[f32], stride: usize, start: usize, out: &mut Vec<[f32; 3]>) {
+    if flat.len() >= stride && out.len() < start {
+        out.resize(start, [0.0; 3]);
+    }
     out.extend(flat.chunks_exact(stride).map(|c| {
         [c[0], c.get(1).copied().unwrap_or(0.0), c.get(2).copied().unwrap_or(0.0)]
     }));
 }
 
-fn items2(flat: &[f32], stride: usize, out: &mut Vec<[f32; 2]>) {
+fn items2(flat: &[f32], stride: usize, start: usize, out: &mut Vec<[f32; 2]>) {
+    if flat.len() >= stride && out.len() < start {
+        out.resize(start, flip_v([0.0, 0.0]));
+    }
     out.extend(flat.chunks_exact(stride).map(|c| flip_v([c[0], c.get(1).copied().unwrap_or(0.0)])));
 }
 
-/// Attributes shorter or longer than the positions are padded / cut, so
-/// one primitive without normals cannot misalign the rest.
+/// Attributes shorter or longer than the positions are padded / cut (see
+/// items3 for primitives without an attribute in front of ones with it).
 fn fit<T: Copy>(v: Vec<T>, n: usize, zero: T) -> Option<Vec<T>> {
     if v.is_empty() {
         return None;
@@ -766,7 +798,10 @@ impl Skin {
         let joints = names
             .into_iter()
             .enumerate()
-            .map(|(i, name)| (name, row_major(&inverse_values, i * inverse_stride).unwrap_or(DMat4::IDENTITY)))
+            .map(|(i, name)| {
+                let matrix = i.checked_mul(inverse_stride).and_then(|offset| row_major(&inverse_values, offset));
+                (name, matrix.unwrap_or(DMat4::IDENTITY))
+            })
             .collect();
 
         let (vertex_indices, vertex_weights) = Skin::parse_weights(node, &sources).unzip();
@@ -783,8 +818,10 @@ impl Skin {
     ) -> Option<(Source, Source)> {
         let vw = last_child(node, "vertex_weights")?;
         let list = skin_inputs(vw);
+        // Lenient, like the primitive inputs: offsets are clamped.
         let (_, joint_offset) = find_input(&list, "JOINT")?;
         let (weight_id, weight_offset) = find_input(&list, "WEIGHT")?;
+        let (joint_offset, weight_offset) = (joint_offset.clamp(0, 1 << 16), weight_offset.clamp(0, 1 << 16));
         let weights = last_child(*sources.get(weight_id)?, "float_array").map(|a| floats_f32(&text(a)))?;
         let vcount = indices(&text(last_child(vw, "vcount")?));
         let v: Vec<i64> = last_child(vw, "v")
@@ -797,17 +834,25 @@ impl Skin {
         let mut pairs: Vec<(f32, f32)> = Vec::new();
         for &count in &vcount {
             let count = if count == BAD_INDEX { 0 } else { count as usize };
-            // A count beyond the remaining <v> data only yields padding.
-            let count = count.min(v.len() / 2 + 1);
+            // Pairs beyond the remaining <v> data are (0, 0), and only the
+            // first four can matter after the sort; reading just the pairs
+            // that exist keeps the loop linear in the size of <v>.
+            let remaining = usize::try_from(stride).map_or(0, |s| (v.len().saturating_sub(s) + 1) / 2);
+            let real = count.min(remaining);
             pairs.clear();
-            for _ in 0..count {
-                let joint = get(stride.saturating_add(joint_offset));
-                let weight_index = get(stride.saturating_add(weight_offset));
+            let mut at = stride;
+            for _ in 0..real {
+                let joint = get(at.saturating_add(joint_offset));
+                let weight_index = get(at.saturating_add(weight_offset));
                 let weight = usize::try_from(weight_index).ok().and_then(|i| weights.get(i)).copied().unwrap_or(0.0);
                 let weight = if weight.is_nan() { 0.0 } else { weight };
                 pairs.push((joint.max(0) as f32, weight));
-                stride += 2;
+                at = at.saturating_add(2);
             }
+            for _ in 0..(count - real).min(4) {
+                pairs.push((0.0, 0.0));
+            }
+            stride = stride.saturating_add(2 * count as i64);
             pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
             for j in 0..4 {
                 let (i, w) = pairs.get(j).copied().unwrap_or((0.0, 0.0));
@@ -866,6 +911,8 @@ struct Builder<'a, 'i, 't> {
     geometry_cache: HashMap<NodeId, Rc<Vec<Rc<Part>>>>,
     source_cache: HashMap<NodeId, Option<Rc<Source>>>,
     skin_cache: HashMap<NodeId, Rc<Skin>>,
+    /// Ear-test steps left for the whole file (MAX_EARCUT_WORK).
+    earcut_budget: u64,
     material_cache: HashMap<NodeId, usize>,
     line_material_cache: HashMap<usize, usize>,
     fallback_material: Option<usize>,
@@ -1080,6 +1127,11 @@ impl<'a, 'i, 't> Builder<'a, 'i, 't> {
                 }
             }
         }
+        // The first joint of a name gives the bone's inverse.
+        let mut inverses: HashMap<&str, DMat4> = HashMap::new();
+        for (name, matrix) in &skin.joints {
+            inverses.entry(name.as_str()).or_insert(*matrix);
+        }
         // root.traverse(): pre-order, collecting Bones.
         let mut bone_data: Vec<(usize, DMat4, bool)> = Vec::new();
         for root in roots {
@@ -1092,11 +1144,7 @@ impl<'a, 'i, 't> Builder<'a, 'i, 't> {
                 }
                 if matches!(self.objs[o].kind, Kind::Bone) {
                     let name = self.objs[o].name.as_deref();
-                    let inverse = skin
-                        .joints
-                        .iter()
-                        .find(|(n, _)| Some(n.as_str()) == name)
-                        .map_or(DMat4::IDENTITY, |(_, m)| *m);
+                    let inverse = name.and_then(|n| inverses.get(n)).copied().unwrap_or(DMat4::IDENTITY);
                     bone_data.push((o, inverse, false));
                 }
                 stack.extend(self.objs[o].children.iter().rev());
@@ -1104,9 +1152,17 @@ impl<'a, 'i, 't> Builder<'a, 'i, 't> {
         }
         // Sort by the controller's joint order; JavaScript array semantics:
         // unmatched bones are pushed after the highest matched slot.
+        // The first bone of a name is the one a joint finds.
+        let mut first_bone: HashMap<&str, usize> = HashMap::new();
+        for (k, (o, _, _)) in bone_data.iter().enumerate() {
+            if let Some(name) = self.objs[*o].name.as_deref() {
+                first_bone.entry(name).or_insert(k);
+            }
+        }
         let mut bones: Vec<Option<(usize, DMat4)>> = Vec::new();
         for (i, (name, _)) in skin.joints.iter().enumerate() {
-            if let Some(data) = bone_data.iter_mut().find(|(o, _, _)| self.objs[*o].name.as_deref() == Some(name.as_str())) {
+            if let Some(&k) = first_bone.get(name.as_str()) {
+                let data = &mut bone_data[k];
                 if bones.len() <= i {
                     bones.resize(i + 1, None);
                 }
@@ -1140,6 +1196,7 @@ impl<'a, 'i, 't> Builder<'a, 'i, 't> {
         let Some(mesh) = child(node, "mesh") else {
             return Vec::new();
         };
+        let earcut_budget = Cell::new(self.earcut_budget);
         let sources: HashMap<&str, Node> =
             children(mesh, "source").filter_map(|s| Some((s.attribute("id")?, s))).collect();
         // The last <vertices>: semantic -> source, first-insertion order.
@@ -1188,6 +1245,8 @@ impl<'a, 'i, 't> Builder<'a, 'i, 't> {
             let mut start = 0.0;
             for prim in prims {
                 let count = prim.declared_count(kind);
+                // Vertices before this primitive: where its attributes start.
+                let first = positions.len();
                 groups.push((start, count));
                 start += count;
                 if let Some(m) = prim.material.filter(|m| !m.is_empty()) {
@@ -1199,35 +1258,35 @@ impl<'a, 'i, 't> Builder<'a, 'i, 't> {
                         "VERTEX" => {
                             for (semantic, vid) in &vertices {
                                 let Some(src) = source(vid) else { continue };
-                                let data = prim.gather(&src, *offset);
+                                let data = prim.gather(&src, *offset, &earcut_budget);
                                 match *semantic {
                                     "POSITION" => {
                                         let before = positions.len();
-                                        items3(&data, src.stride, &mut positions);
+                                        items3(&data, src.stride, 0, &mut positions);
                                         if let Some((si, sw)) = skin_sources {
-                                            skin_index.extend(prim.gather(si, *offset));
-                                            skin_weight.extend(prim.gather(sw, *offset));
+                                            skin_index.extend(prim.gather(si, *offset, &earcut_budget));
+                                            skin_weight.extend(prim.gather(sw, *offset, &earcut_budget));
                                         }
                                         // #3803: primitives without UVs next to
                                         // ones with them get (0, 0).
                                         if !prim.has_uv && uvs_need_fix {
-                                            uv0.resize(uv0.len() + positions.len() - before, flip_v([0.0, 0.0]));
+                                            uv0.resize(uv0.len().max(before) + positions.len() - before, flip_v([0.0, 0.0]));
                                         }
                                     }
-                                    "NORMAL" => items3(&data, src.stride, &mut normals),
-                                    "TEXCOORD" => items2(&data, src.stride, &mut uv0),
-                                    "TEXCOORD1" => items2(&data, src.stride, &mut uv1),
+                                    "NORMAL" => items3(&data, src.stride, first, &mut normals),
+                                    "TEXCOORD" => items2(&data, src.stride, first, &mut uv0),
+                                    "TEXCOORD1" => items2(&data, src.stride, first, &mut uv1),
                                     _ => {}
                                 }
                             }
                         }
                         "NORMAL" | "TEXCOORD" | "TEXCOORD1" => {
                             let Some(src) = source(id) else { continue };
-                            let data = prim.gather(&src, *offset);
+                            let data = prim.gather(&src, *offset, &earcut_budget);
                             match name.as_str() {
-                                "NORMAL" => items3(&data, src.stride, &mut normals),
-                                "TEXCOORD" => items2(&data, src.stride, &mut uv0),
-                                _ => items2(&data, src.stride, &mut uv1),
+                                "NORMAL" => items3(&data, src.stride, first, &mut normals),
+                                "TEXCOORD" => items2(&data, src.stride, first, &mut uv0),
+                                _ => items2(&data, src.stride, first, &mut uv1),
                             }
                         }
                         _ => {}
@@ -1271,6 +1330,7 @@ impl<'a, 'i, 't> Builder<'a, 'i, 't> {
                 material_keys,
             }));
         }
+        self.earcut_budget = earcut_budget.get();
         parts
     }
 
@@ -1651,6 +1711,11 @@ impl<'a, 'i, 't> Builder<'a, 'i, 't> {
                 .enumerate()
                 .filter_map(|(p, &(start, count))| {
                     let material = *d.materials.get(p)?;
+                    // A NaN start or count draws nothing in three
+                    // (f64::max / min would drop the NaN).
+                    if start.is_nan() || count.is_nan() {
+                        return None;
+                    }
                     let s = start.max(0.0);
                     let e = (start + count).min(n as f64);
                     let len = e - s;
@@ -1891,6 +1956,8 @@ fn pivot_chain(node: Node) -> DMat4 {
 /// holes. The z-order hashing three enables above 80 points only speeds up
 /// the ear test; the result is the same.
 mod earcut {
+    use std::cell::Cell;
+
     use glam::DVec2;
 
     struct N {
@@ -1901,26 +1968,37 @@ mod earcut {
         next: usize,
     }
 
-    struct E {
+    struct E<'b> {
         n: Vec<N>,
         tris: Vec<usize>,
+        /// Steps left, shared by all polygons of a file.
+        budget: &'b Cell<u64>,
     }
 
-    pub fn triangulate(points: &[DVec2]) -> Vec<usize> {
-        let mut e = E { n: Vec::with_capacity(points.len() + 8), tris: Vec::new() };
-        let Some(outer) = e.linked_list(points) else { return Vec::new() };
+    /// None when `budget` ran out, which leaves the result incomplete.
+    pub fn triangulate(points: &[DVec2], budget: &Cell<u64>) -> Option<Vec<usize>> {
+        let mut e = E { n: Vec::with_capacity(points.len() + 8), tris: Vec::new(), budget };
+        let Some(outer) = e.linked_list(points) else { return Some(Vec::new()) };
         if e.n[outer].next == e.n[outer].prev {
-            return Vec::new();
+            return Some(Vec::new());
         }
         e.earcut_linked(Some(outer), 0);
-        e.tris
+        if budget.get() == 0 {
+            return None;
+        }
+        Some(e.tris)
     }
 
     fn truthy(v: f64) -> bool {
         v != 0.0 && !v.is_nan()
     }
 
-    impl E {
+    impl E<'_> {
+        /// Charges one step of work.
+        fn spend(&self) {
+            self.budget.set(self.budget.get().saturating_sub(1));
+        }
+
         fn x(&self, a: usize) -> f64 {
             self.n[a].x
         }
@@ -2016,6 +2094,10 @@ mod earcut {
             let Some(mut ear) = ear else { return };
             let mut stop = ear;
             while self.prev(ear) != self.next(ear) {
+                self.spend();
+                if self.budget.get() == 0 {
+                    return;
+                }
                 let prev = self.prev(ear);
                 let next = self.next(ear);
                 if self.is_ear(ear) {
@@ -2055,6 +2137,7 @@ mod earcut {
             let (x1, y1) = (max(max(ax, bx), cx), max(max(ay, by), cy));
             let mut p = self.next(c);
             while p != a {
+                self.spend();
                 let (px, py) = (self.x(p), self.y(p));
                 if px >= x0
                     && px <= x1
@@ -2102,6 +2185,9 @@ mod earcut {
             loop {
                 let mut b = self.next(self.next(a));
                 while b != self.prev(a) {
+                    if self.budget.get() == 0 {
+                        return;
+                    }
                     if self.n[a].i != self.n[b].i && self.is_valid_diagonal(a, b) {
                         let c = self.split_polygon(a, b);
                         let an = self.next(a);
@@ -2160,6 +2246,7 @@ mod earcut {
             let (ai, bi) = (self.n[a].i, self.n[b].i);
             let mut p = a;
             loop {
+                self.spend();
                 let pn = self.next(p);
                 let (pi, pni) = (self.n[p].i, self.n[pn].i);
                 if pi != ai && pni != ai && pi != bi && pni != bi && self.intersects(p, pn, a, b) {
@@ -2186,6 +2273,7 @@ mod earcut {
             let px = (self.x(a) + self.x(b)) / 2.0;
             let py = (self.y(a) + self.y(b)) / 2.0;
             loop {
+                self.spend();
                 let pn = self.next(p);
                 if ((self.y(p) > py) != (self.y(pn) > py))
                     && self.y(pn) != self.y(p)

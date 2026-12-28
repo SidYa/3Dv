@@ -10,7 +10,20 @@ use crate::scene::{srgb_to_linear, Mesh, Placement, Scene, Topology};
 
 pub fn load(path: &Path) -> Result<Scene, LoadError> {
     let data = std::fs::read(path)?;
-    let mut mesh = if is_binary(&data) { parse_binary(&data)? } else { parse_ascii(&data)? };
+    let mut mesh = if is_binary(&data) {
+        parse_binary(&data)?
+    } else {
+        match parse_ascii(&data) {
+            Ok(mesh) => mesh,
+            // A binary file whose header starts with "solid" and whose size
+            // is not exactly that of its face count: no ASCII vertices, but
+            // binary data after the header.
+            Err(e) => match binary_fallback(&data) {
+                Some(mesh) => mesh,
+                None => return Err(e),
+            },
+        }
+    };
     let vertex_colors = mesh.colors.is_some();
     let mut scene = Scene::default();
     let material = scene.add_material(mesh_default_material(vertex_colors));
@@ -40,6 +53,16 @@ pub(crate) fn is_binary_header(data: &[u8], size: u64) -> bool {
         }
     }
     true
+}
+
+/// The binary reading of a file taken for ASCII that has no ASCII vertices.
+/// Only for data that cannot be text (a NUL after the header), so an empty
+/// ASCII solid stays the error it was.
+fn binary_fallback(data: &[u8]) -> Option<Mesh> {
+    if data.len() < 84 || !data[80..].contains(&0) {
+        return None;
+    }
+    parse_binary(data).ok().filter(|mesh| !mesh.positions.is_empty())
 }
 
 fn parse_binary(data: &[u8]) -> Result<Mesh, LoadError> {
