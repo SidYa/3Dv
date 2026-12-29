@@ -85,57 +85,56 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS ${{ matrix.arch }} (.dmg)
-    # Apple Silicon; the Intel build is cross-compiled. "latest": GitHub retires old macOS
-    # images.
+    name: macOS arm64 + x64 (.dmg)
+    # Both packages in one job, one after the other: macOS machines are scarce, and a job
+    # that gets none in 15 minutes is cancelled. Apple Silicon; the Intel build is
+    # cross-compiled. "latest": GitHub retires old macOS images.
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x64
-            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@1.99.0
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: core
-          key: ${{ matrix.target }}
       - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
 
-      - name: UI
+      - name: UI dependencies
         working-directory: app
-        env:
-          # gen-licenses.mjs lists the crates of the target being built.
-          CARGO_BUILD_TARGET: ${{ matrix.target }}
-        run: |
-          npm ci --no-audit --no-fund
-          npm run build
+        run: npm ci --no-audit --no-fund
 
-      - name: Build
-        working-directory: core
-        run: |
+      - name: Build arm64
+        env:
+          TARGET: aarch64-apple-darwin
+        run: &macos-build |
           # Release binaries carry no paths of the build machine in their panic messages.
           export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$HOME/.rustup=rustup --remap-path-prefix=$GITHUB_WORKSPACE=3Dv"
+          # The UI is built for each target: gen-licenses.mjs lists the crates of the
+          # target being built.
+          (cd app && CARGO_BUILD_TARGET="$TARGET" npm run build)
           # The UI is already built; Tauri would run its build command from the wrong
           # directory.
-          ../app/node_modules/.bin/tauri build --target ${{ matrix.target }} --bundles dmg \
+          cd core
+          ../app/node_modules/.bin/tauri build --target "$TARGET" --bundles dmg \
             -c '{"build":{"beforeBuildCommand":""}}'
+
+      - name: Build x64
+        env:
+          TARGET: x86_64-apple-darwin
+        run: *macos-build
 
       - uses: actions/upload-artifact@v7
         with:
-          name: 3dv-macos-${{ matrix.arch }}
-          path: core/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          name: 3dv-macos
+          path: |
+            core/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            core/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
 
   # One job attaches everything, after all the packages are built. All or nothing: a
